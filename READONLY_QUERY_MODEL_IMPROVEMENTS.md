@@ -45,7 +45,7 @@ dotnet test ReadonlyDbContextGenerator.sln --no-restore --verbosity minimal
 - SQLite runtime smoke-тест.
 - CI для Windows і Linux з build/test/pack.
 
-Ці пункти не потрібно повторно ставити як невиконані завдання зі старих оглядів. Зокрема, цей план враховує зауваження з [DESIGN_REVIEW_FEEDBACK.md](DESIGN_REVIEW_FEEDBACK.md).
+Ці пункти не потрібно повторно ставити як невиконані завдання зі старих оглядів. Зокрема, цей план враховує зауваження до попередніх рекомендацій. Зведений список знахідок і їхній поточний стан: [REVIEW.md](REVIEW.md).
 
 ## 3. Основні проблеми та пріоритети
 

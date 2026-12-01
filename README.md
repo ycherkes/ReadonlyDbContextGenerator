@@ -166,6 +166,8 @@ public partial interface IReadOnlyMyDbContext : IDisposable, IAsyncDisposable
 
 ## Contributing
 
+Known issues, their status and the plans that address them are listed in [REVIEW.md](https://github.com/ycherkes/ReadonlyDbContextGenerator/blob/main/REVIEW.md).
+
 Contributions are welcome! Please submit issues or pull requests on the [ReadonlyDbContextGenerator](https://github.com/ycherkes/ReadonlyDbContextGenerator).
 
 We welcome ideas, bug reports, and feature suggestions from the community!

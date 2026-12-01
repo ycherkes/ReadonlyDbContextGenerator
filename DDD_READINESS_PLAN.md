@@ -2,6 +2,7 @@
 
 Дата: 2026-12-01. База: commit `aa9b49c` (v0.2.8).
 Джерело: [tests/UnitTests/DddScenarioTests.cs](tests/UnitTests/DddScenarioTests.cs), 27 сценаріїв.
+Знахідки цього плану разом з усіма іншими зведено в [REVIEW.md](REVIEW.md) (розділи 2.1–2.2).
 
 ## Статус
 
