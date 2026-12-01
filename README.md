@@ -70,7 +70,7 @@ Rich domain models are supported in part. The following shapes produce a working
 
 - private setters, private constructors, factory methods and behaviour methods;
 - constructors that take entities or value objects and validate or call domain methods: calls to methods that are not copied are removed, and parameters are assigned to the properties EF Core binds them to;
-- computed properties, operators and value-object equality (`Equals`, `GetHashCode`, `GetEqualityComponents`), together with the methods they call;
+- computed properties, operators and value-object equality (`Equals`, `GetHashCode`, `GetEqualityComponents`, `IEquatable<T>`), together with the methods they call;
 - domain events kept in a backing field and ignored in the model;
 - generic entity base classes such as `Entity<TId>` and `AggregateRoot<TId>`;
 - encapsulated child collections exposed as `IReadOnlyCollection<T>` or `IReadOnlyList<T>` over a backing field, when the child entity's table name is configured explicitly (`ToTable`);

@@ -79,6 +79,42 @@ internal sealed class MemberTransferPlan
         property is { IsStatic: false, SetMethod: { IsInitOnly: false } }
         && _types.Contains(property.ContainingType.OriginalDefinition);
 
+    /// <summary>
+    /// Whether the readonly copy of <paramref name="type"/> can implement the external interface
+    /// <paramref name="contract"/> (with rewritten type arguments): every member it requires is implemented by a
+    /// copied method, a default interface method or the compiler, or by a get-only property (setters become init).
+    /// </summary>
+    public bool KeepsExternalInterface(INamedTypeSymbol type, INamedTypeSymbol contract)
+    {
+        foreach (var member in contract.AllInterfaces.Append(contract).SelectMany(i => i.GetMembers()).Where(m => m.IsAbstract && !m.IsStatic))
+        {
+            var implementation = type.FindImplementationForInterfaceMember(member);
+            var implemented = implementation switch
+            {
+                IMethodSymbol { ContainingType.TypeKind: TypeKind.Interface } => true,
+                IMethodSymbol { IsImplicitlyDeclared: true } => true,
+                IMethodSymbol method => _types.Contains(method.ContainingType.OriginalDefinition) && IsTransferred(method),
+                IPropertySymbol property => _types.Contains(property.ContainingType.OriginalDefinition)
+                                            && member is IPropertySymbol { SetMethod: null or { IsInitOnly: true } },
+                IEventSymbol @event => _types.Contains(@event.ContainingType.OriginalDefinition),
+                _ => false
+            };
+            if (!implemented)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static IEnumerable<INamedTypeSymbol> ExternalInterfaces(INamedTypeSymbol type, HashSet<ITypeSymbol> types) =>
+        type.Interfaces.Where(contract => !types.Contains(contract.OriginalDefinition));
+
+    private static IEnumerable<IMethodSymbol> ContractMethods(INamedTypeSymbol contract) =>
+        contract.AllInterfaces.Append(contract).SelectMany(i => i.GetMembers()).OfType<IMethodSymbol>()
+            .Where(method => method.IsAbstract && !method.IsStatic && method.MethodKind == MethodKind.Ordinary);
+
     /// <summary>Whether <paramref name="node"/> calls, references or converts through a method that is not copied.</summary>
     public bool ReferencesRemovedMethod(SyntaxNode node, SemanticModel semanticModel) =>
         node != null && ReferencedMethods(node, semanticModel).Any(IsRemoved);
@@ -96,8 +132,24 @@ internal sealed class MemberTransferPlan
         var analysis = new Analysis(types, compilation);
 
         var roots = new List<(ISymbol Member, SyntaxNode Syntax)>();
+        var externalContracts = new List<List<IMethodSymbol>>();
         foreach (var type in types.OfType<INamedTypeSymbol>())
         {
+            // Implementations of external interfaces (IEquatable<Order>, IComparable<Order>) keep the readonly type
+            // implementing the contract. The implementations of one interface are copied or blocked together.
+            foreach (var contract in ExternalInterfaces(type, types))
+            {
+                var implementations = ContractMethods(contract)
+                    .Select(member => type.FindImplementationForInterfaceMember(member) as IMethodSymbol)
+                    .Where(implementation => implementation != null
+                                             && SymbolEqualityComparer.Default.Equals(implementation.ContainingType.OriginalDefinition, type))
+                    .Select(Normalize)
+                    .ToList();
+                externalContracts.Add(implementations);
+                roots.AddRange(implementations.SelectMany(implementation => analysis.Syntaxes(implementation)
+                    .Select(syntax => ((ISymbol)implementation, syntax))));
+            }
+
             foreach (var member in type.GetMembers().Where(member => !member.IsImplicitlyDeclared))
             {
                 switch (member)
@@ -156,6 +208,14 @@ internal sealed class MemberTransferPlan
             foreach (var edge in edges)
             {
                 Enqueue(edge);
+            }
+        }
+
+        foreach (var contract in externalContracts)
+        {
+            foreach (var implementation in contract.Where(dependencies.ContainsKey))
+            {
+                dependencies[implementation].AddRange(contract.Where(other => !SymbolEqualityComparer.Default.Equals(other, implementation)));
             }
         }
 
@@ -276,6 +336,15 @@ internal sealed class MemberTransferPlan
                 {
                     yield return Normalize(deconstruct);
                 }
+
+                // A call through an interface on a known receiver type also runs that type's implementation:
+                // ((IEquatable<Order>)this).Equals(other) depends on Order's IEquatable<Order>.Equals.
+                if (descendant is IInvocationOperation { TargetMethod.ContainingType.TypeKind: TypeKind.Interface } interfaceCall
+                    && StripConversions(interfaceCall.Instance)?.Type is INamedTypeSymbol { TypeKind: not TypeKind.Interface } receiverType
+                    && receiverType.FindImplementationForInterfaceMember(interfaceCall.TargetMethod) is IMethodSymbol implementation)
+                {
+                    yield return Normalize(implementation);
+                }
             }
         }
 
@@ -287,6 +356,16 @@ internal sealed class MemberTransferPlan
                 yield return Normalize(method);
             }
         }
+    }
+
+    private static IOperation StripConversions(IOperation operation)
+    {
+        while (operation is IConversionOperation conversion)
+        {
+            operation = conversion.Operand;
+        }
+
+        return operation;
     }
 
     /// <summary><c>Deconstruct</c>, <c>GetEnumerator</c>/<c>MoveNext</c>/<c>Current</c>, <c>GetAwaiter</c>/<c>GetResult</c>.</summary>

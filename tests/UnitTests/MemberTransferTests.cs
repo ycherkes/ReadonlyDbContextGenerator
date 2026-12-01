@@ -563,6 +563,69 @@ public class MemberTransferTests
         Assert.DoesNotContain("M1()", order);
     }
 
+    [Theory]
+    [InlineData("""
+        public List<Line> Lines { get; private set; } = new();
+        public override string ToString() => Format(Lines);
+        private static string Format(ICollection<Line> lines) => lines.Count.ToString();
+        """, "global::System.Collections.Generic.List<ReadOnlyLine> Lines")]
+    [InlineData("""
+        private Order() { }
+        public Order(ICollection<Line> lines) { Lines = lines; }
+        public ICollection<Line> Lines { get; private set; } = new List<Line>();
+        """, "global::System.Collections.Generic.ICollection<ReadOnlyLine> Lines")]
+    [InlineData("""
+        public List<Line> Lines { get; private set; } = new();
+        public int Count => Lines.Count;
+        public override string ToString() => string.Join(",", Lines.Select(l => l.Id));
+        public void AddLine(Line line) => Lines.Add(line);
+        """, "IReadOnlyCollection<ReadOnlyLine> Lines")]
+    public void CollectionsKeepTheirTypeOnlyWhenCopiedCodeNeedsIt(string members, string expected)
+    {
+        var source = Entity("public int Id { get; private set; }" + Environment.NewLine + members,
+            extraTypes: "public class Line { public int Id { get; set; } }");
+
+        var order = GeneratorHarness.RunAndAssertCompiles(source).GeneratedSource("ReadOnlyOrder.g.cs");
+
+        Assert.Contains(expected, order);
+    }
+
+    [Fact]
+    public void ExternalInterfacesAreKeptWhenTheReadonlyTypeImplementsThem()
+    {
+        var source = Entity("""
+            public int Id { get; private set; }
+            bool IEquatable<Order>.Equals(Order? other) => other is not null && other.Id == Id;
+            public override bool Equals(object? obj) => obj is Order other && ((IEquatable<Order>)this).Equals(other);
+            public override int GetHashCode() => Id;
+            """).Replace("public class Order", "public sealed class Order : IEquatable<Order>");
+
+        var order = GeneratorHarness.RunAndAssertCompiles(source).GeneratedSource("ReadOnlyOrder.g.cs");
+
+        Assert.Contains("public sealed class ReadOnlyOrder : IEquatable<ReadOnlyOrder>", order);
+        Assert.Contains("bool IEquatable<ReadOnlyOrder>.Equals(ReadOnlyOrder? other)", order);
+    }
+
+    [Fact]
+    public void ExternalInterfaceIsDroppedWithEverythingThatCallsItWhenItsImplementationIsBlocked()
+    {
+        var source = Entity("""
+            public int Id { get; private set; }
+            public int Comparisons { get; private set; }
+            bool IEquatable<Order>.Equals(Order? other) { Comparisons++; return other is not null && other.Id == Id; }
+            public override bool Equals(object? obj) => obj is Order other && ((IEquatable<Order>)this).Equals(other);
+            public override int GetHashCode() => Id;
+            """).Replace("public class Order", "public sealed class Order : IEquatable<Order>");
+
+        var result = GeneratorHarness.RunAndAssertCompiles(source);
+
+        var order = result.GeneratedSource("ReadOnlyOrder.g.cs");
+        Assert.Matches(@"public sealed class ReadOnlyOrder\s*\{", order);
+        Assert.DoesNotContain("IEquatable", order);
+        Assert.DoesNotContain("bool Equals(object", order);
+        Assert.Contains(result.Diagnostics, d => d.Id == "RDCTX003");
+    }
+
     [Fact]
     public void GenericBaseClassKeepsItsTypeArguments()
     {
