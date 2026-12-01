@@ -1,6 +1,7 @@
 ﻿using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Operations;
 using ReadonlyDbContextGenerator.Helpers;
 using ReadonlyDbContextGenerator.Model;
 using System;
@@ -24,7 +25,8 @@ internal static class CodeGenerator
         // names (ReadOnlyX_Ns_Sub) instead of colliding. Registering configuration classes also makes
         // references to them (such as `new FooConfig()` inside OnModelCreating) point at the generated
         // readonly configuration classes instead of the originals.
-        var generatedTypeNames = CreateGeneratedTypeNames(GetEntityTypes(info.Entities)
+        var entityTypes = GetEntityTypes(info.Entities).ToList();
+        var generatedTypeNames = CreateGeneratedTypeNames(entityTypes
             .Concat(info.DbContexts.Select(dbContext => (ITypeSymbol)dbContext.TypeSymbol))
             .Concat(info.Configurations.Where(config => config.ConfigType != null).Select(config => (ITypeSymbol)config.ConfigType)));
 
@@ -43,11 +45,35 @@ internal static class CodeGenerator
             }
         }
 
+        // Which methods are copied to the readonly entities: those that copied code needs (see MemberTransferPlan).
+        // Contexts and configurations are starting points too, e.g. `OrderStatus.FromValue` in HasConversion.
+        var contextAndConfigurationSyntax = info.DbContexts
+            .SelectMany(dbContext => dbContext.TypeSymbol.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax()))
+            .Concat(info.Configurations.Select(config => (SyntaxNode)config.SyntaxNode))
+            .ToList();
+        var transferPlan = MemberTransferPlan.Create(entityTypes, contextAndConfigurationSyntax, info.Compilation);
+        var collectionsKeepingTheirType = FindCollectionsKeepingTheirType(entityTypes, contextAndConfigurationSyntax, transferPlan, info.Compilation);
+        foreach (var blocked in transferPlan.Blocked)
+        {
+            context.ReportDiagnostic(Diagnostic.Create(
+                DiagnosticDescriptors.MemberNotTransferred,
+                blocked.Location,
+                blocked.Member?.ToDisplayString() ?? "Readonly context or configuration code",
+                blocked.BlockingMethod.ToDisplayString(),
+                blocked.Member switch
+                {
+                    IPropertySymbol => "Its getter throws NotSupportedException in the readonly entity, and setter statements that call it are removed.",
+                    IMethodSymbol { MethodKind: MethodKind.StaticConstructor } => "Statements that call it are removed from the static constructor of the readonly entity.",
+                    null => "The readonly context or configuration that calls it does not compile.",
+                    _ => "It is not copied to the readonly entity."
+                }));
+        }
+
         // Each entity, configuration and context is generated in isolation: a failure is reported for
         // that item and the others are still generated.
         var output = new IsolatedSourceOutput(context);
 
-        GenerateReadOnlyEntities(output, info, commonNamespace, generatedTypeNames);
+        GenerateReadOnlyEntities(output, info, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType);
 
         foreach (var config in info.Configurations)
         {
@@ -285,7 +311,7 @@ internal static class CodeGenerator
     }
 
     private static void GenerateReadOnlyEntities(IsolatedSourceOutput output, AggregatedInfo info, string commonNamespace,
-        Dictionary<ITypeSymbol, string> generatedTypeNames)
+        Dictionary<ITypeSymbol, string> generatedTypeNames, MemberTransferPlan transferPlan, ISet<ISymbol> collectionsKeepingTheirType)
     {
         var processedEntities = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
         var additionalEntitiesToProcess = new List<EntityInfo>();
@@ -316,7 +342,7 @@ internal static class CodeGenerator
                         SyntaxNode = declaration
                     };
                     var readonlyFileName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
-                    var readOnlyEntityCode = ModifyEntitySyntax(declarationInfo, declaration, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames);
+                    var readOnlyEntityCode = ModifyEntitySyntax(declarationInfo, declaration, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType);
                     var sourceHint = GetSourceHintName(entity.Type, readonlyFileName);
                     if (declarations.Length > 1)
                     {
@@ -346,7 +372,7 @@ internal static class CodeGenerator
                     output.TryAdd(EntityItem(entity.Type), GetIdentifierLocation(entity.SyntaxNode), () =>
                     {
                         var readonlyFileName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
-                        var readOnlyEntityCode = ModifyEntitySyntax(entity, entity.SyntaxNode!, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames);
+                        var readOnlyEntityCode = ModifyEntitySyntax(entity, entity.SyntaxNode!, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType);
                         return [($"{GetSourceHintName(entity.Type, readonlyFileName)}.g.cs", readOnlyEntityCode)];
                     });
                 }
@@ -406,6 +432,410 @@ internal static class CodeGenerator
                        interfaceType.OriginalDefinition.SpecialType == SpecialType.System_Collections_Generic_IReadOnlyCollection_T));
     }
 
+    /// <summary>
+    /// Collection navigations are exposed as <c>IReadOnlyCollection&lt;ReadOnlyX&gt;</c>, unless code that is copied
+    /// uses the value where only the original collection type fits: passes it to an <c>ICollection&lt;T&gt;</c> or
+    /// <c>List&lt;T&gt;</c> parameter, returns or stores it as such, assigns it a collection that is not read-only, or
+    /// calls members a read-only collection does not have (<c>Add</c>, the indexer). Such a property keeps its type
+    /// with readonly elements. Only copied code counts: domain methods calling <c>Lines.Add</c> are not copied.
+    /// </summary>
+    private static ISet<ISymbol> FindCollectionsKeepingTheirType(IReadOnlyList<ITypeSymbol> entityTypes, IReadOnlyList<SyntaxNode> contextAndConfigurationSyntax,
+        MemberTransferPlan transferPlan, Compilation compilation)
+    {
+        var types = new HashSet<ITypeSymbol>(entityTypes.Select(type => type.OriginalDefinition), SymbolEqualityComparer.Default);
+        var regions = new List<SyntaxNode>(contextAndConfigurationSyntax);
+        foreach (var type in types.OfType<INamedTypeSymbol>())
+        {
+            foreach (var member in type.GetMembers().Where(member => !member.IsImplicitlyDeclared))
+            {
+                var syntaxes = member.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax()).ToList();
+                switch (member)
+                {
+                    case IPropertySymbol or IFieldSymbol:
+                        regions.AddRange(syntaxes);
+                        break;
+                    case IMethodSymbol { MethodKind: MethodKind.Constructor or MethodKind.StaticConstructor }:
+                        foreach (var constructor in syntaxes.OfType<ConstructorDeclarationSyntax>())
+                        {
+                            var semanticModel = compilation.GetSemanticModel(constructor.SyntaxTree);
+                            IReadOnlyList<SyntaxNode> statements = constructor.Body != null
+                                ? constructor.Body.Statements
+                                : constructor.ExpressionBody != null ? [constructor.ExpressionBody.Expression] : [];
+                            regions.AddRange(PruneStatements(statements, semanticModel, transferPlan));
+                            if (constructor.Initializer != null)
+                            {
+                                regions.Add(constructor.Initializer);
+                            }
+                        }
+
+                        break;
+                    case IMethodSymbol method when transferPlan.IsTransferred(method):
+                        regions.AddRange(syntaxes);
+                        if (method.PartialImplementationPart != null)
+                        {
+                            regions.AddRange(method.PartialImplementationPart.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax()));
+                        }
+
+                        break;
+                }
+            }
+        }
+
+        var result = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        foreach (var region in regions)
+        {
+            var semanticModel = compilation.GetSemanticModel(region.SyntaxTree);
+            foreach (var operation in MemberTransferPlan.Operations(region, semanticModel).SelectMany(o => o.DescendantsAndSelf()))
+            {
+                if (operation is IPropertyReferenceOperation use
+                    && IsReadOnlyCollectionNavigation(use.Property, types)
+                    && !UseAcceptsReadOnlyCollection(use))
+                {
+                    result.Add(use.Property.OriginalDefinition);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private static bool IsReadOnlyCollectionNavigation(IPropertySymbol property, HashSet<ITypeSymbol> types) =>
+        property.Type is INamedTypeSymbol { IsGenericType: true } collection
+        && SymbolHelper.IsCollection(collection.OriginalDefinition)
+        && types.Contains(collection.TypeArguments[0].OriginalDefinition)
+        && types.Contains(property.ContainingType.OriginalDefinition);
+
+    /// <summary>Whether this use of a collection navigation still compiles once it is IReadOnlyCollection&lt;T&gt;.</summary>
+    private static bool UseAcceptsReadOnlyCollection(IPropertyReferenceOperation use)
+    {
+        switch (use.Parent)
+        {
+            case IConversionOperation conversion when conversion.Operand == use:
+                return !conversion.IsImplicit || AcceptsReadOnlyCollection(conversion.Type);
+            case IArgumentOperation argument:
+                return AcceptsReadOnlyCollection(argument.Parameter?.Type);
+            case IInvocationOperation invocation when invocation.Instance == use:
+                return invocation.TargetMethod.Name is "GetEnumerator" or "Equals" or "GetHashCode" or "ToString" or "GetType";
+            case IPropertyReferenceOperation property when property.Instance == use:
+                return property.Property is { Name: "Count", IsIndexer: false };
+            case IAssignmentOperation assignment when assignment.Target == use:
+                return ValueIsReadOnlyCollection(assignment.Value);
+            case IAssignmentOperation assignment when assignment.Value == use:
+                return AcceptsReadOnlyCollection(assignment.Target.Type);
+            case IVariableInitializerOperation { Parent: IVariableDeclaratorOperation declarator }:
+                return declarator.Syntax is VariableDeclaratorSyntax { Parent: VariableDeclarationSyntax { Type.IsVar: true } }
+                       || AcceptsReadOnlyCollection(declarator.Symbol.Type);
+            case IReturnOperation:
+                return AcceptsReadOnlyCollection(use.Type);
+            default:
+                return true;
+        }
+    }
+
+    private static bool AcceptsReadOnlyCollection(ITypeSymbol type) =>
+        type == null
+        || type.SpecialType is SpecialType.System_Object or SpecialType.System_Collections_IEnumerable
+        || type.TypeKind == TypeKind.Dynamic
+        || type.OriginalDefinition.SpecialType is SpecialType.System_Collections_Generic_IEnumerable_T
+            or SpecialType.System_Collections_Generic_IReadOnlyCollection_T;
+
+    private static bool ValueIsReadOnlyCollection(IOperation value)
+    {
+        while (value is IConversionOperation { IsImplicit: true } conversion)
+        {
+            value = conversion.Operand;
+        }
+
+        return value.Type == null || IsReadOnlyCollection(value.Type);
+    }
+
+    private static MethodDeclarationSyntax TransferMethod(MethodDeclarationSyntax method, PropertyInitializerRewriter rewriter,
+        IReadOnlyDictionary<ITypeSymbol, string> generatedTypeNames, SemanticModel semanticModel)
+    {
+        var typeRewriter = new TypeReferenceRewriter(generatedTypeNames, semanticModel);
+        var rewritten = ((MethodDeclarationSyntax)rewriter.Visit(method))
+            .WithReturnType((TypeSyntax)typeRewriter.Visit(method.ReturnType));
+        if (method.ExplicitInterfaceSpecifier != null)
+        {
+            rewritten = rewritten.WithExplicitInterfaceSpecifier(
+                method.ExplicitInterfaceSpecifier.WithName((NameSyntax)typeRewriter.Visit(method.ExplicitInterfaceSpecifier.Name)));
+        }
+
+        return rewritten;
+    }
+
+    /// <summary>
+    /// A constructor of a readonly entity. Parameter types and the body are rewritten. Statements that call a
+    /// method which is not copied are removed, together with statements that depend on locals they declare or
+    /// write, so domain logic such as raising events does not run. A removed statement may have been what
+    /// assigned a parameter to its property (<c>SetNumber(number)</c>), and EF Core materializes the entity through
+    /// a constructor whose parameters it binds to properties by name. So for each parameter a removed statement
+    /// used, the property EF Core binds it to is assigned when no remaining statement assigns it and the
+    /// constructor initializer (<c>base(...)</c>, <c>this(...)</c>) does not receive it.
+    /// </summary>
+    private static ConstructorDeclarationSyntax TransferConstructor(ConstructorDeclarationSyntax constructor, INamedTypeSymbol entityType,
+        PropertyInitializerRewriter rewriter, SemanticModel semanticModel, MemberTransferPlan transferPlan, string readonlyClassName)
+    {
+        var rewritten = ((ConstructorDeclarationSyntax)rewriter.Visit(constructor))
+            .WithIdentifier(SyntaxFactory.Identifier(readonlyClassName).WithTriviaFrom(constructor.Identifier));
+
+        IReadOnlyList<SyntaxNode> originalStatements = constructor.Body != null
+            ? constructor.Body.Statements
+            : constructor.ExpressionBody != null ? [constructor.ExpressionBody.Expression] : [];
+        var keptStatements = PruneStatements(originalStatements, semanticModel, transferPlan);
+        var removedStatements = originalStatements.Except(keptStatements).ToList();
+
+        // Only writes to the instance under construction, made by the constructor itself (not by a lambda or
+        // local function it declares), count as assigning the property.
+        var assignedMembers = new HashSet<ISymbol>(keptStatements
+            .SelectMany(statement => MemberTransferPlan.Operations(statement, semanticModel))
+            .SelectMany(operation => operation.DescendantsAndSelf())
+            .SelectMany(MemberTransferPlan.AssignmentTargets)
+            .Where(target => !IsInsideLambdaOrLocalFunction(target))
+            .Select(target => target switch
+            {
+                IPropertyReferenceOperation { Instance: IInstanceReferenceOperation } property => property.Property.OriginalDefinition,
+                IFieldReferenceOperation { Instance: IInstanceReferenceOperation } field => (ISymbol)field.Field.OriginalDefinition,
+                _ => null
+            })
+            .Where(symbol => symbol != null), SymbolEqualityComparer.Default);
+
+        var statements = keptStatements
+            .Select(statement => statement is ExpressionSyntax expression
+                ? SyntaxFactory.ExpressionStatement((ExpressionSyntax)rewriter.Visit(expression))
+                : (StatementSyntax)rewriter.Visit(statement))
+            .ToList();
+
+        var constructorSymbol = semanticModel.GetDeclaredSymbol(constructor);
+        if (constructorSymbol != null && removedStatements.Count > 0)
+        {
+            var passedToInitializer = ReferencedParameters(constructor.Initializer, semanticModel);
+            var usedByRemovedStatements = new HashSet<IParameterSymbol>(
+                removedStatements.SelectMany(statement => ReferencedParameters(statement, semanticModel)), SymbolEqualityComparer.Default);
+            foreach (var parameter in constructorSymbol.Parameters.Where(p => usedByRemovedStatements.Contains(p) && !passedToInitializer.Contains(p)))
+            {
+                var property = FindBindableProperty(entityType, parameter);
+                if (property != null && !assignedMembers.Contains(property.OriginalDefinition) && IsAssignableInConstructor(property, entityType))
+                {
+                    statements.Add(SyntaxFactory.ParseStatement($"this.{EscapeIdentifier(property.Name)} = {EscapeIdentifier(parameter.Name)};"));
+                }
+            }
+        }
+
+        return rewritten
+            .WithExpressionBody(null)
+            .WithSemicolonToken(default)
+            .WithBody(SyntaxFactory.Block(statements));
+    }
+
+    private static bool IsInsideLambdaOrLocalFunction(IOperation operation)
+    {
+        for (var current = operation.Parent; current != null; current = current.Parent)
+        {
+            if (current is IAnonymousFunctionOperation or ILocalFunctionOperation)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Whether the statement writes a property whose setter becomes <c>init</c> in a way an init accessor does
+    /// not allow: on another instance (<c>other.Number = ...</c>), or from a lambda or local function.
+    /// </summary>
+    private static bool WritesInitOnlyPropertyIllegally(SyntaxNode statement, SemanticModel semanticModel, MemberTransferPlan transferPlan) =>
+        MemberTransferPlan.Operations(statement, semanticModel)
+            .SelectMany(operation => operation.DescendantsAndSelf())
+            .SelectMany(MemberTransferPlan.AssignmentTargets)
+            .Any(target => target is IPropertyReferenceOperation reference
+                           && transferPlan.BecomesInitOnly(reference.Property)
+                           && (reference.Instance is not IInstanceReferenceOperation || IsInsideLambdaOrLocalFunction(target)));
+
+    private static HashSet<IParameterSymbol> ReferencedParameters(SyntaxNode node, SemanticModel semanticModel) =>
+        new(node == null
+                ? []
+                : node.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>()
+                    .Select(name => semanticModel.GetSymbolInfo(name).Symbol)
+                    .OfType<IParameterSymbol>(),
+            SymbolEqualityComparer.Default);
+
+    /// <summary>
+    /// The property EF Core binds a constructor parameter to: the same type, and the first of the names EF Core
+    /// tries, matched exactly: <c>name</c>, <c>Name</c>, <c>_name</c>, <c>_Name</c>, <c>m_name</c>, <c>m_Name</c>.
+    /// </summary>
+    private static IPropertySymbol FindBindableProperty(INamedTypeSymbol entityType, IParameterSymbol parameter)
+    {
+        var name = parameter.Name;
+        var pascal = char.ToUpperInvariant(name[0]) + name.Substring(1);
+        var candidateNames = new[] { name, pascal, "_" + name, "_" + pascal, "m_" + name, "m_" + pascal }.Distinct(StringComparer.Ordinal);
+
+        foreach (var candidateName in candidateNames)
+        {
+            for (var type = entityType; type != null; type = type.BaseType)
+            {
+                var property = type.GetMembers(candidateName).OfType<IPropertySymbol>().FirstOrDefault(candidate =>
+                    !candidate.IsStatic && SymbolEqualityComparer.Default.Equals(candidate.Type, parameter.Type));
+                if (property != null)
+                {
+                    return property;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsAssignableInConstructor(IPropertySymbol property, INamedTypeSymbol entityType)
+    {
+        if (SymbolEqualityComparer.Default.Equals(property.ContainingType.OriginalDefinition, entityType))
+        {
+            // A setter (which becomes init), or a get-only auto-property.
+            return property.SetMethod != null
+                   || property.ContainingType.GetMembers().OfType<IFieldSymbol>()
+                       .Any(field => SymbolEqualityComparer.Default.Equals(field.AssociatedSymbol, property));
+        }
+
+        return property.SetMethod is { DeclaredAccessibility: not Accessibility.Private };
+    }
+
+    /// <summary>
+    /// Copies of a property accessor must not call methods that are not copied: such a getter throws
+    /// NotSupportedException (RDCTX003 explains why), such setter statements and initializers are removed.
+    /// </summary>
+    private static PropertyDeclarationSyntax RemoveCallsToRemovedMethods(PropertyDeclarationSyntax original, PropertyDeclarationSyntax rewritten,
+        SemanticModel semanticModel, MemberTransferPlan transferPlan)
+    {
+        const string notSupported = "throw new global::System.NotSupportedException(\"This member depends on a method that is not part of the readonly entity (see warning RDCTX003).\")";
+
+        if (original.ExpressionBody != null && ReferencesRemovedMethod(original.ExpressionBody, semanticModel, transferPlan))
+        {
+            rewritten = rewritten.WithExpressionBody(SyntaxFactory.ArrowExpressionClause(SyntaxFactory.ParseExpression(notSupported)));
+        }
+
+        if (original.Initializer != null && ReferencesRemovedMethod(original.Initializer, semanticModel, transferPlan))
+        {
+            rewritten = rewritten.WithInitializer(null).WithSemicolonToken(default);
+        }
+
+        if (original.AccessorList == null)
+        {
+            return rewritten;
+        }
+
+        var accessors = rewritten.AccessorList.Accessors.Select((accessor, index) =>
+        {
+            var originalAccessor = original.AccessorList.Accessors[index];
+            if (!ReferencesRemovedMethod(originalAccessor, semanticModel, transferPlan))
+            {
+                return accessor;
+            }
+
+            if (originalAccessor.IsKind(SyntaxKind.GetAccessorDeclaration))
+            {
+                return accessor.WithBody(null)
+                    .WithExpressionBody(SyntaxFactory.ArrowExpressionClause(SyntaxFactory.ParseExpression(notSupported)))
+                    .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken));
+            }
+
+            // The setter (init accessor) keeps the statements that do not call a removed method. The analysis runs
+            // on the original statements; the kept ones are taken from the rewritten accessor at the same position.
+            if (originalAccessor.Body == null)
+            {
+                return accessor.WithExpressionBody(null).WithSemicolonToken(default).WithBody(SyntaxFactory.Block());
+            }
+
+            var kept = PruneStatements(originalAccessor.Body.Statements, semanticModel, transferPlan)
+                .Select(statement => accessor.Body.Statements[originalAccessor.Body.Statements.IndexOf((StatementSyntax)statement)]);
+            return accessor.WithBody(SyntaxFactory.Block(kept));
+        });
+
+        return rewritten.WithAccessorList(rewritten.AccessorList.WithAccessors(SyntaxFactory.List(accessors)));
+    }
+
+    /// <summary>
+    /// The statements (or expression bodies) that do not call a method which is not copied, nor depend on a
+    /// local that a removed statement declares or writes (assignments, <c>out</c>/<c>ref</c> arguments, local
+    /// functions). Repeated until nothing more is removed, so a local function used before its declaration and
+    /// chains of dependent statements are handled regardless of order.
+    /// </summary>
+    private static IReadOnlyList<SyntaxNode> PruneStatements(IEnumerable<SyntaxNode> statements, SemanticModel semanticModel, MemberTransferPlan transferPlan)
+    {
+        var all = statements.ToList();
+        var removed = new bool[all.Count];
+        var removedLocals = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+
+        bool changed;
+        do
+        {
+            changed = false;
+            for (var i = 0; i < all.Count; i++)
+            {
+                if (removed[i])
+                {
+                    continue;
+                }
+
+                var statement = all[i];
+                var remove = transferPlan.ReferencesRemovedMethod(statement, semanticModel)
+                             || WritesInitOnlyPropertyIllegally(statement, semanticModel, transferPlan)
+                             || statement.DescendantNodesAndSelf().OfType<SimpleNameSyntax>()
+                                 .Any(name => semanticModel.GetSymbolInfo(name).Symbol is { } symbol && removedLocals.Contains(symbol));
+                if (!remove)
+                {
+                    continue;
+                }
+
+                removed[i] = true;
+                changed = true;
+                foreach (var local in DeclaredOrWrittenLocals(statement, semanticModel))
+                {
+                    removedLocals.Add(local);
+                }
+            }
+        }
+        while (changed);
+
+        return all.Where((_, index) => !removed[index]).ToList();
+    }
+
+    private static IEnumerable<ISymbol> DeclaredOrWrittenLocals(SyntaxNode statement, SemanticModel semanticModel)
+    {
+        foreach (var node in statement.DescendantNodesAndSelf())
+        {
+            var declared = node switch
+            {
+                VariableDeclaratorSyntax or SingleVariableDesignationSyntax or LocalFunctionStatementSyntax => semanticModel.GetDeclaredSymbol(node),
+                _ => null
+            };
+            if (declared != null)
+            {
+                yield return declared;
+            }
+        }
+
+        foreach (var operation in MemberTransferPlan.Operations(statement, semanticModel).SelectMany(o => o.DescendantsAndSelf()))
+        {
+            var written = MemberTransferPlan.AssignmentTargets(operation).ToList();
+            if (operation is IArgumentOperation { Parameter.RefKind: RefKind.Out or RefKind.Ref } argument)
+            {
+                written.Add(argument.Value);
+            }
+
+            foreach (var target in written)
+            {
+                if (target is ILocalReferenceOperation local)
+                {
+                    yield return local.Local;
+                }
+            }
+        }
+    }
+
+    private static bool ReferencesRemovedMethod(SyntaxNode node, SemanticModel semanticModel, MemberTransferPlan transferPlan) =>
+        transferPlan.ReferencesRemovedMethod(node, semanticModel);
+
     private static string EntityItem(ITypeSymbol type) => $"entity '{type?.ToDisplayString()}'";
 
     private static Location GetIdentifierLocation(TypeDeclarationSyntax declaration) =>
@@ -418,11 +848,15 @@ internal static class CodeGenerator
         List<EntityInfo> additionalEntitiesToProcess,
         Compilation compilation,
         string commonNamespace,
-        Dictionary<ITypeSymbol, string> generatedTypeNames)
+        Dictionary<ITypeSymbol, string> generatedTypeNames,
+        MemberTransferPlan transferPlan,
+        ISet<ISymbol> collectionsKeepingTheirType)
     {
 
         processedEntities.Add(entity.Type.OriginalDefinition);
         var sm = compilation.GetSemanticModel(entitySyntax.SyntaxTree);
+        var rewriter = new PropertyInitializerRewriter(generatedTypeNames, sm, transferPlan);
+        var readonlyClassName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
 
         // Convert properties to init-only and navigation properties to IReadOnlyCollection<ReadOnlyEntity>
         var modifiedMembers = entitySyntax.Members
@@ -431,15 +865,48 @@ internal static class CodeGenerator
                 if (member is FieldDeclarationSyntax field)
                 {
                     var fieldType = (TypeSyntax)new TypeReferenceRewriter(generatedTypeNames, sm).Visit(field.Declaration.Type);
-                    var rewritten = (FieldDeclarationSyntax)new PropertyInitializerRewriter(generatedTypeNames, sm).Visit(field);
-                    return rewritten.WithDeclaration(rewritten.Declaration.WithType(fieldType));
+                    var rewritten = (FieldDeclarationSyntax)rewriter.Visit(field);
+                    rewritten = rewritten.WithDeclaration(rewritten.Declaration.WithType(fieldType));
+
+                    // An initializer that calls a method which is not copied is dropped.
+                    var variables = rewritten.Declaration.Variables
+                        .Select((variable, index) => ReferencesRemovedMethod(field.Declaration.Variables[index].Initializer, sm, transferPlan)
+                            ? variable.WithInitializer(null)
+                            : variable);
+                    return rewritten.WithDeclaration(rewritten.Declaration.WithVariables(SyntaxFactory.SeparatedList(variables)));
+                }
+
+                if (member is MethodDeclarationSyntax method)
+                {
+                    return transferPlan.IsTransferred(sm.GetDeclaredSymbol(method)) ? TransferMethod(method, rewriter, generatedTypeNames, sm) : null;
+                }
+
+                if (member is OperatorDeclarationSyntax operatorDeclaration)
+                {
+                    return transferPlan.IsTransferred(sm.GetDeclaredSymbol(operatorDeclaration))
+                        ? ((OperatorDeclarationSyntax)rewriter.Visit(operatorDeclaration))
+                            .WithReturnType((TypeSyntax)new TypeReferenceRewriter(generatedTypeNames, sm).Visit(operatorDeclaration.ReturnType))
+                        : null;
+                }
+
+                if (member is ConversionOperatorDeclarationSyntax conversion)
+                {
+                    return transferPlan.IsTransferred(sm.GetDeclaredSymbol(conversion))
+                        ? ((ConversionOperatorDeclarationSyntax)rewriter.Visit(conversion))
+                            .WithType((TypeSyntax)new TypeReferenceRewriter(generatedTypeNames, sm).Visit(conversion.Type))
+                        : null;
+                }
+
+                if (member is ConstructorDeclarationSyntax constructor)
+                {
+                    return TransferConstructor(constructor, (INamedTypeSymbol)entity.Type.OriginalDefinition, rewriter, sm, transferPlan, readonlyClassName);
                 }
 
                 if (member is PropertyDeclarationSyntax prop)
                 {
                     var declaredSymbol = sm.GetDeclaredSymbol(prop);
                     var propTypeSymbol = declaredSymbol?.Type ?? sm.GetTypeInfo(prop.Type).Type;
-                    prop = (PropertyDeclarationSyntax)new PropertyInitializerRewriter(generatedTypeNames, sm).Visit(prop);
+                    prop = RemoveCallsToRemovedMethods(prop, (PropertyDeclarationSyntax)rewriter.Visit(prop), sm, transferPlan);
 
                     // Handle navigation properties/entities (including collections and nullable refs)
                     var (navigationTargetSymbol, isCollection) = GetNavigationTargetType(propTypeSymbol);
@@ -483,7 +950,9 @@ internal static class CodeGenerator
                         // A collection is exposed as IReadOnlyCollection<ReadOnlyX> only when every value the property
                         // produces converts to it. `ISet<Line> Lines => _set` would otherwise not compile (CS0266);
                         // such properties keep their original collection type with the element type rewritten.
-                        if (!isCollection || CanExposeAsReadOnlyCollection((PropertyDeclarationSyntax)member, sm))
+                        if (!isCollection
+                            || CanExposeAsReadOnlyCollection((PropertyDeclarationSyntax)member, sm)
+                            && (declaredSymbol == null || !collectionsKeepingTheirType.Contains(declaredSymbol.OriginalDefinition)))
                         {
                             prop = prop.WithType(newTypeSyntax);
                         }
@@ -522,13 +991,10 @@ internal static class CodeGenerator
                 }
 
                 return member;
-            });
-
-        // Remove methods from the entity (DDD approach often use them in domain rich model)
-        modifiedMembers = modifiedMembers.Where(m => m is not MethodDeclarationSyntax);
+            })
+            .Where(member => member != null);
 
         // Update the class name to append "ReadOnly"
-        var readonlyClassName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
         var newIdentifier = SyntaxFactory.Identifier(readonlyClassName);
 
         modifiedMembers = modifiedMembers.Select(member =>
@@ -548,6 +1014,12 @@ internal static class CodeGenerator
             .WithIdentifier(newIdentifier)
             .WithMembers(SyntaxFactory.List(modifiedMembers));
 
+        // Positional record parameters declare properties: their types are rewritten like property types.
+        if (entitySyntax is RecordDeclarationSyntax { ParameterList: not null } record)
+        {
+            newEntitySyntax = ((RecordDeclarationSyntax)newEntitySyntax).WithParameterList((ParameterListSyntax)rewriter.Visit(record.ParameterList));
+        }
+
         var baseClassList = new List<BaseTypeSyntax>();
         var baseInterfaceList = new List<BaseTypeSyntax>();
 
@@ -563,6 +1035,15 @@ internal static class CodeGenerator
                 var referencedEntityClassOrInterface = SyntaxHelper.FindEntityClassOrInterface(type, compilation);
                 if (referencedEntityClassOrInterface == null)
                 {
+                    // An external interface (IEquatable<Order>) stays, with readonly type arguments, when the readonly
+                    // type implements all of it; code such as ((IEquatable<Order>)this).Equals(other) needs it.
+                    if (typeInfo.Type is INamedTypeSymbol { TypeKind: TypeKind.Interface } contract
+                        && transferPlan.KeepsExternalInterface((INamedTypeSymbol)entity.Type.OriginalDefinition, contract))
+                    {
+                        baseInterfaceList.Add(SyntaxFactory.SimpleBaseType(
+                            ((TypeSyntax)new TypeReferenceRewriter(generatedTypeNames, sm).Visit(type.Type)).WithoutTrivia()));
+                    }
+
                     continue;
                 }
 
@@ -578,8 +1059,10 @@ internal static class CodeGenerator
                 {
                     generatedTypeNames[typeInfo.Type.OriginalDefinition] = GetReadonlyTypeName(typeInfo.Type.Name);
                 }
-                var readonlyName = GetReadonlyTypeName(typeInfo.Type, generatedTypeNames);
-                var readonlyType = SyntaxFactory.SimpleBaseType(SyntaxFactory.ParseTypeName(readonlyName));
+                // Rewritten from the syntax, so that a generic base keeps its (rewritten) type arguments:
+                // Entity<OrderId> becomes ReadOnlyEntity<OrderId>.
+                var readonlyType = SyntaxFactory.SimpleBaseType(
+                    ((TypeSyntax)new TypeReferenceRewriter(generatedTypeNames, sm).Visit(type.Type)).WithoutTrivia());
 
                 if (existingAdditionalEntity.SyntaxNode is InterfaceDeclarationSyntax)
                 {
@@ -739,7 +1222,7 @@ internal static class CodeGenerator
     }
 
     private sealed class PropertyInitializerRewriter(
-        IReadOnlyDictionary<ITypeSymbol, string> typeNames, SemanticModel model) : CSharpSyntaxRewriter
+        IReadOnlyDictionary<ITypeSymbol, string> typeNames, SemanticModel model, MemberTransferPlan transferPlan = null) : CSharpSyntaxRewriter
     {
         public override SyntaxNode VisitTypeArgumentList(TypeArgumentListSyntax node)
         {
@@ -752,14 +1235,17 @@ internal static class CodeGenerator
             var symbol = model.GetSymbolInfo(node).Symbol;
             var copiedMember = symbol is IPropertySymbol { IsStatic: true } property
                     && typeNames.ContainsKey(property.ContainingType.OriginalDefinition)
+                || symbol is IFieldSymbol { IsStatic: true } staticField
+                    && typeNames.ContainsKey(staticField.ContainingType.OriginalDefinition)
                 || symbol is INamedTypeSymbol { ContainingType: not null } nestedType
-                    && typeNames.ContainsKey(nestedType.ContainingType.OriginalDefinition);
+                    && typeNames.ContainsKey(nestedType.ContainingType.OriginalDefinition)
+                || symbol is IMethodSymbol { IsStatic: true } staticMethod
+                    && transferPlan != null && transferPlan.IsTransferred(staticMethod);
             if (copiedMember
                 && model.GetSymbolInfo(node.Expression).Symbol is ITypeSymbol receiverType
                 && typeNames.TryGetValue(receiverType.OriginalDefinition, out var readonlyName))
             {
-                return rewritten.WithExpression(
-                    SyntaxFactory.IdentifierName(readonlyName).WithTriviaFrom(node.Expression));
+                return rewritten.WithExpression(RewriteTypeReceiver(node.Expression, readonlyName, typeNames, model));
             }
 
             return rewritten;
@@ -768,7 +1254,7 @@ internal static class CodeGenerator
         public override SyntaxNode VisitInvocationExpression(InvocationExpressionSyntax node)
         {
             var rewritten = (InvocationExpressionSyntax)base.VisitInvocationExpression(node);
-            if (model.GetOperation(node) is Microsoft.CodeAnalysis.Operations.INameOfOperation
+            if (model.GetOperation(node) is INameOfOperation
                 && node.ArgumentList.Arguments.Count == 1
                 && model.GetSymbolInfo(node.ArgumentList.Arguments[0].Expression).Symbol is ITypeSymbol type
                 && typeNames.TryGetValue(type.OriginalDefinition, out var readonlyName))
@@ -917,6 +1403,27 @@ internal static class CodeGenerator
         }
     }
 
+    /// <summary>
+    /// The readonly type as the receiver of a static member access. A generic receiver keeps its (rewritten)
+    /// type arguments: <c>Entity&lt;Guid&gt;.Create()</c> becomes <c>ReadOnlyEntity&lt;Guid&gt;.Create()</c>.
+    /// </summary>
+    private static ExpressionSyntax RewriteTypeReceiver(ExpressionSyntax receiver, string readonlyName,
+        IReadOnlyDictionary<ITypeSymbol, string> typeNames, SemanticModel model)
+    {
+        var genericName = receiver switch
+        {
+            GenericNameSyntax generic => generic,
+            QualifiedNameSyntax { Right: GenericNameSyntax generic } => generic,
+            MemberAccessExpressionSyntax { Name: GenericNameSyntax generic } => generic,
+            AliasQualifiedNameSyntax { Name: GenericNameSyntax generic } => generic,
+            _ => null
+        };
+
+        return genericName != null
+            ? ((ExpressionSyntax)new TypeReferenceRewriter(typeNames, model).Visit(genericName)).WithTriviaFrom(receiver)
+            : SyntaxFactory.IdentifierName(readonlyName).WithTriviaFrom(receiver);
+    }
+
     private sealed class TypeReferenceRewriter(IReadOnlyDictionary<ITypeSymbol, string> typeNames, SemanticModel model) : CSharpSyntaxRewriter
     {
         public override SyntaxNode VisitIdentifierName(IdentifierNameSyntax node)
@@ -934,7 +1441,7 @@ internal static class CodeGenerator
         {
             if (TryGetReadonlyName(model.GetSymbolInfo(node.Expression).Symbol as ITypeSymbol, out var readonlyName))
             {
-                return node.WithExpression(SyntaxFactory.IdentifierName(readonlyName).WithTriviaFrom(node.Expression));
+                return node.WithExpression(RewriteTypeReceiver(node.Expression, readonlyName, typeNames, model));
             }
 
             return base.VisitMemberAccessExpression(node);
@@ -985,6 +1492,14 @@ internal static class CodeGenerator
             var updatedArguments = node.TypeArgumentList.Arguments
                 .Select(arg => (TypeSyntax)Visit(arg) ?? arg)
                 .ToArray();
+
+            // A generated generic type (Entity<TId> -> ReadOnlyEntity<TId>) is renamed, keeping its type arguments.
+            if (TryGetReadonlyName(model.GetSymbolInfo(node).Symbol as INamedTypeSymbol, out var readonlyGenericName))
+            {
+                return SyntaxFactory.GenericName(SyntaxFactory.Identifier(readonlyGenericName))
+                    .WithTypeArgumentList(SyntaxFactory.TypeArgumentList(SyntaxFactory.SeparatedList(updatedArguments)))
+                    .WithTriviaFrom(node);
+            }
 
             // Special handling: ValueComparer<List<ReadOnlyX>> should align with generated IReadOnlyCollection properties.
             if (node.Identifier.Text == "ValueComparer" && node.TypeArgumentList.Arguments.Count == 1)
@@ -1132,12 +1647,96 @@ internal static class CodeGenerator
     /// </summary>
     private static IReadOnlyList<IReadOnlyList<UsingDirectiveSyntax>> GetNamespaceScopedUsingLevels(SyntaxNode declaration, SemanticModel semanticModel)
     {
-        return declaration.Ancestors().OfType<BaseNamespaceDeclarationSyntax>()
+        var namespaceDeclarations = declaration.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().ToList();
+        var innermostNamespace = namespaceDeclarations.Count == 0 ? null : semanticModel.GetDeclaredSymbol(namespaceDeclarations[0]) as INamespaceSymbol;
+
+        return namespaceDeclarations
+            .AsEnumerable()
             .Reverse()
             .Where(namespaceDeclaration => namespaceDeclaration.Usings.Count > 0)
-            .Select(namespaceDeclaration => (IReadOnlyList<UsingDirectiveSyntax>)namespaceDeclaration.Usings
-                .Select(directive => WithoutNullableDirectives(QualifyUsingDirective(directive, semanticModel)))
-                .ToList())
+            .Select(namespaceDeclaration => (IReadOnlyList<UsingDirectiveSyntax>)WithNamespaceMemberAliases(
+                namespaceDeclaration,
+                declaration,
+                namespaceDeclaration.Usings.Select(directive => WithoutNullableDirectives(QualifyUsingDirective(directive, semanticModel))).ToList(),
+                innermostNamespace,
+                semanticModel))
+            .ToList();
+    }
+
+    /// <summary>
+    /// In the original code, a simple type name is looked up in the declaration's namespace (and each enclosing
+    /// one) before the usings of that namespace block: with <c>namespace Shop.Domain { using Lib; ... }</c>,
+    /// <c>Token</c> is <c>Shop.Domain.Token</c> even if <c>Lib</c> has a <c>Token</c>. The generated code lives in
+    /// another namespace and imports <c>Shop.Domain</c> at file level, below the copied block usings, so
+    /// <c>Lib.Token</c> would win silently. For every type of an imported namespace whose name the original lookup
+    /// finds earlier, an alias to that earlier type is added to the block (an alias wins over imports).
+    /// Generic types cannot be aliased; such a conflict remains.
+    /// </summary>
+    private static List<UsingDirectiveSyntax> WithNamespaceMemberAliases(BaseNamespaceDeclarationSyntax namespaceDeclaration,
+        SyntaxNode declaration, List<UsingDirectiveSyntax> usings, INamespaceSymbol innermostNamespace, SemanticModel semanticModel)
+    {
+        // Only names the copied declaration uses can need an alias.
+        var usedNames = new HashSet<string>(
+            declaration.DescendantNodes().OfType<IdentifierNameSyntax>().Select(name => name.Identifier.ValueText), StringComparer.Ordinal);
+
+        if (innermostNamespace == null || semanticModel.GetDeclaredSymbol(namespaceDeclaration) is not INamespaceSymbol blockNamespace)
+        {
+            return usings;
+        }
+
+        // Namespaces whose members the original lookup checks before the usings of this block.
+        var precedingNamespaces = new List<INamespaceSymbol>();
+        for (var current = innermostNamespace; current is { IsGlobalNamespace: false }; current = current.ContainingNamespace)
+        {
+            precedingNamespaces.Add(current);
+            if (SymbolEqualityComparer.Default.Equals(current, blockNamespace))
+            {
+                break;
+            }
+        }
+
+        var aliases = new Dictionary<string, UsingDirectiveSyntax>(StringComparer.Ordinal);
+        foreach (var directive in namespaceDeclaration.Usings.Where(d => d.Alias == null && !d.StaticKeyword.IsKind(SyntaxKind.StaticKeyword)))
+        {
+            if (semanticModel.GetSymbolInfo(directive.Name).Symbol is not INamespaceSymbol importedNamespace)
+            {
+                continue;
+            }
+
+            foreach (var importedType in importedNamespace.GetTypeMembers().Where(type => type.Arity == 0))
+            {
+                if (aliases.ContainsKey(importedType.Name)
+                    || !usedNames.Contains(importedType.Name)
+                    || !semanticModel.Compilation.IsSymbolAccessibleWithin(importedType, semanticModel.Compilation.Assembly))
+                {
+                    continue;
+                }
+
+                var earlierType = precedingNamespaces
+                    .Select(ns => ns.GetTypeMembers(importedType.Name, 0).FirstOrDefault())
+                    .FirstOrDefault(type => type != null);
+                // A file-local type cannot be referenced from the generated file: no alias for it.
+                if (earlierType != null
+                    && !earlierType.IsFileLocal
+                    && semanticModel.Compilation.IsSymbolAccessibleWithin(earlierType, semanticModel.Compilation.Assembly)
+                    && !SymbolEqualityComparer.Default.Equals(earlierType, importedType))
+                {
+                    aliases[importedType.Name] = SyntaxFactory.UsingDirective(
+                        SyntaxFactory.NameEquals(EscapeIdentifier(importedType.Name)),
+                        SyntaxFactory.ParseName(earlierType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)));
+                }
+            }
+        }
+
+        if (aliases.Count == 0)
+        {
+            return usings;
+        }
+
+        // A user alias with the same name is shadowed by the namespace member in the original lookup too.
+        return usings
+            .Where(directive => directive.Alias == null || !aliases.ContainsKey(directive.Alias.Name.Identifier.ValueText))
+            .Concat(aliases.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => pair.Value))
             .ToList();
     }
 
