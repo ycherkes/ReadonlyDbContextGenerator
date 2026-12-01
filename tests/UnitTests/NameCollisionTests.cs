@@ -79,6 +79,68 @@ public class NameCollisionTests
     }
 
     [Fact]
+    public void NestedTypesWithTheSameNameInOneNamespaceGetDistinctNames()
+    {
+        var source = """
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Sample
+            {
+                public class Sales { public class Item { public int Id { get; set; } public string Sku { get; set; } = ""; } }
+                public class Billing { public class Item { public int Id { get; set; } public decimal Amount { get; set; } } }
+
+                public class ItemsContext : DbContext
+                {
+                    public DbSet<Sales.Item> SalesItems { get; set; } = null!;
+                    public DbSet<Billing.Item> BillingItems { get; set; } = null!;
+                }
+            }
+            """;
+
+        var result = GeneratorHarness.RunAndAssertCompiles([source], out var output);
+
+        var context = result.GeneratedSource("ReadOnlyItemsContext.g.cs");
+        Assert.Contains("DbSet<ReadOnlyItem_Sample_Sales> SalesItems", context);
+        Assert.Contains("DbSet<ReadOnlyItem_Sample_Billing> BillingItems", context);
+        Assert.NotNull(output.GetTypeByMetadataName("Sample.Generated.ReadOnlyItem_Sample_Sales")!.GetMembers("Sku").SingleOrDefault());
+        Assert.NotNull(output.GetTypeByMetadataName("Sample.Generated.ReadOnlyItem_Sample_Billing")!.GetMembers("Amount").SingleOrDefault());
+    }
+
+    [Fact]
+    public void NamesThatStillCollideAfterTheSuffixAreNumbered()
+    {
+        // Namespace A_B with type C, and namespace A with nested type B.C, both flatten to the suffix A_B.
+        var source = """
+            using Microsoft.EntityFrameworkCore;
+
+            namespace A_B
+            {
+                public class C { public int Id { get; set; } public string First { get; set; } = ""; }
+            }
+
+            namespace A
+            {
+                public class B { public class C { public int Id { get; set; } public string Second { get; set; } = ""; } }
+
+                public class ApplicationContext : DbContext
+                {
+                    public DbSet<A_B.C> Firsts { get; set; } = null!;
+                    public DbSet<B.C> Seconds { get; set; } = null!;
+                }
+            }
+            """;
+
+        var result = GeneratorHarness.RunAndAssertCompiles([source], out var output);
+
+        var context = result.GeneratedSource("ReadOnlyApplicationContext.g.cs");
+        // Numbered in fully qualified name order: global::A.B.C sorts before global::A_B.C.
+        Assert.Contains("DbSet<ReadOnlyC_A_B> Seconds", context);
+        Assert.Contains("DbSet<ReadOnlyC_A_B_2> Firsts", context);
+        Assert.NotNull(output.GetTypeByMetadataName("Generated.ReadOnlyC_A_B")!.GetMembers("Second").SingleOrDefault());
+        Assert.NotNull(output.GetTypeByMetadataName("Generated.ReadOnlyC_A_B_2")!.GetMembers("First").SingleOrDefault());
+    }
+
+    [Fact]
     public void ConfigurationsWithTheSameNameInDifferentNamespacesGetDistinctNames()
     {
         var source = """

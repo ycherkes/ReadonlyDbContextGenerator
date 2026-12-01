@@ -7,6 +7,8 @@ namespace UnitTests;
 /// <summary>
 /// A failure while generating one entity, configuration or context must be reported for that item
 /// (RDCTX002 at its declaration) without removing the generated code of the other items.
+/// No known input crashes the generator any more, so the isolation is tested on
+/// <see cref="IsolatedSourceOutput"/> directly, which generation routes every item through.
 /// </summary>
 public class GenerationIsolationTests
 {
@@ -66,50 +68,6 @@ public class GenerationIsolationTests
 
         Assert.Throws<OperationCanceledException>(() => output.TryAdd("entity 'A'", Location.None, () => throw new OperationCanceledException()));
         Assert.Empty(diagnostics);
-    }
-
-    [Fact]
-    public void CrashInOneEntityKeepsTheOtherContextsGenerated()
-    {
-        // Two nested entity types with the same name in one namespace still get the same generated name
-        // (REVIEW.md, R4), so the second one fails with a duplicate source file name. That real failure is
-        // used here to check the isolation end to end; replace the trigger once R4 is fixed.
-        var source = """
-            using Microsoft.EntityFrameworkCore;
-
-            namespace Sample
-            {
-                public class Sales { public class Item { public int Id { get; set; } } }
-                public class Billing { public class Item { public int Id { get; set; } } }
-                public class Widget { public int Id { get; set; } }
-
-                public class ItemsContext : DbContext
-                {
-                    public DbSet<Sales.Item> SalesItems { get; set; } = null!;
-                    public DbSet<Billing.Item> BillingItems { get; set; } = null!;
-                }
-
-                public class WidgetsContext : DbContext
-                {
-                    public DbSet<Widget> Widgets { get; set; } = null!;
-                }
-            }
-            """;
-
-        var compilation = GeneratorHarness.CreateCompilation("Isolation", GeneratorHarness.Parse(source));
-        var driver = GeneratorHarness.CreateDriver().RunGeneratorsAndUpdateCompilation(compilation, out _, out var diagnostics);
-        var result = driver.GetRunResult().Results.Single();
-
-        var crash = Assert.Single(diagnostics, d => d.Id == "RDCTX002");
-        Assert.Contains("entity 'Sample.Billing.Item'", crash.GetMessage());
-        Assert.True(crash.Location.IsInSource);
-        Assert.DoesNotContain(diagnostics, d => d.Id == "CS8785");
-
-        var hintNames = result.GeneratedSources.Select(s => s.HintName).ToArray();
-        Assert.Contains("ReadOnlyWidgetsContext.g.cs", hintNames);
-        Assert.Contains("IReadOnlyWidgetsContext.g.cs", hintNames);
-        Assert.Contains("ReadOnlyWidget.g.cs", hintNames);
-        Assert.Contains("ReadOnlyItemsContext.g.cs", hintNames);
     }
 
     private static (IsolatedSourceOutput Output, List<string> Added, List<Diagnostic> Diagnostics) CreateOutput()

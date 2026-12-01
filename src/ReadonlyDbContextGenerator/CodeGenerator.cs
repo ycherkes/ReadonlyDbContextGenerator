@@ -169,13 +169,42 @@ internal static class CodeGenerator
         var result = new Dictionary<ITypeSymbol, string>(SymbolEqualityComparer.Default);
         foreach (var type in distinctTypes)
         {
+            // The suffix names where the type is declared: its namespace and, for nested types, the types
+            // that contain it (Sample.Sales.Item -> ReadOnlyItem_Sample_Sales), so that nested types with the
+            // same name in one namespace do not collide.
             var suffix = duplicateNames.Contains(type.Name)
-                ? $"_{GetNamespaceIdentifier(type.ContainingNamespace)}"
+                ? $"_{GetNamespaceIdentifier(type.ContainingNamespace)}{GetContainingTypesIdentifier(type)}"
                 : string.Empty;
             result[type] = $"ReadOnly{type.Name}{suffix}";
         }
 
+        // Different declaration paths can still flatten to the same suffix (type C in namespace A.B and
+        // nested type B.C in namespace A, or Item and Item<T>). Number the remaining collisions in a
+        // stable order so that every generated type, and its source file, has a distinct name.
+        foreach (var collision in result.GroupBy(pair => pair.Value, StringComparer.Ordinal).Where(group => group.Count() > 1).ToList())
+        {
+            var ordered = collision
+                .OrderBy(pair => pair.Key.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), StringComparer.Ordinal)
+                .ThenBy(pair => (pair.Key as INamedTypeSymbol)?.Arity ?? 0)
+                .ToList();
+            for (var i = 1; i < ordered.Count; i++)
+            {
+                result[ordered[i].Key] = $"{collision.Key}_{i + 1}";
+            }
+        }
+
         return result;
+    }
+
+    private static string GetContainingTypesIdentifier(ITypeSymbol type)
+    {
+        var containingTypes = new List<string>();
+        for (var containing = type.ContainingType; containing != null; containing = containing.ContainingType)
+        {
+            containingTypes.Insert(0, containing.Name);
+        }
+
+        return containingTypes.Count == 0 ? string.Empty : "_" + string.Join("_", containingTypes);
     }
 
     private static string GetSourceHintName(ITypeSymbol type, string generatedName)

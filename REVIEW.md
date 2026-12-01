@@ -63,7 +63,6 @@ Priority: **P0** gives a wrong EF model or broken build for common code. **P1** 
 
 | ID | P | Finding | Evidence | Planned in |
 |---|---|---|---|---|
-| R4 | P1 | Nested entity types with the same name in the same namespace (`Sales.Item`, `Billing.Item`) still get the same generated name, because the collision suffix is the namespace only. The second one fails with a duplicate source file name: since v0.2.9 this is reported as `RDCTX002` for that entity, and everything else is still generated. | Verified ([GenerationIsolationTests](tests/UnitTests/GenerationIsolationTests.cs) uses it as its failure trigger) | Not yet planned: include containing types in the suffix |
 | R3 | P1 | Generation is global and implicit. Every `DbContext` gets a twin, including test and migration contexts. The namespace is the common prefix of *all* contexts, entities and configurations, so adding an entity in another namespace renames every generated type. There is no way to configure the namespace, prefix or collection type. | *code* | Query model §8.3, §8.4 |
 
 ### 2.4 Incrementality
@@ -127,6 +126,7 @@ Both limitations are described in the README.
 | Contexts or configurations with the same short name in different namespaces produced duplicate hint names, so the generator crashed and all generated code disappeared. They now get distinct names (`ReadOnlyAppDbContext_Sales`), like entities. | v0.2.9 |
 | Configurations were deduplicated by entity type. A second configuration of the same entity was applied with the original, mutable type, which put that type in the readonly model. | v0.2.9 |
 | One exception anywhere in generation removed the generated code of every context. Each entity, configuration and context is now generated in isolation, and `RDCTX002` names the failed item at its declaration. | v0.2.9 |
+| Nested entity types with the same name in one namespace (`Sales.Item`, `Billing.Item`) got the same generated name, and generation failed with a duplicate source file name. The collision suffix now includes containing types (`ReadOnlyItem_Sample_Sales`); names that still coincide are numbered. | v0.2.9 |
 
 The improvements assessment recommended `#nullable enable` in every file. v0.2.9 emits `#nullable enable annotations`, and only where the original code has annotations enabled. The metadata EF needs is kept, without adding warnings to generated code.
 
@@ -135,9 +135,8 @@ The improvements assessment recommended `#nullable enable` in every file. v0.2.9
 | # | Items | Why | Breaking |
 |---|---|---|---|
 | 1 | E1, E2, E3 (DDD stage 2) | Common entity code does not compile | Generated members change |
-| 2 | R4 | Nested entities with the same name fail to generate | Generated names of colliding nested types |
-| 3 | A2, A3, A1 (DDD stage 3) | Runtime failures against a real schema | Generated types change for converted ids |
-| 4 | A5 | Noisy configurations | No |
-| 5 | I1 | IDE performance | No |
-| 6 | R3, C1, C2 | Predictable API, stronger contract | Yes: release as 0.3 / 1.0 |
-| 7 | H1–H6 | Maintainability and release quality | No |
+| 2 | A2, A3, A1 (DDD stage 3) | Runtime failures against a real schema | Generated types change for converted ids |
+| 3 | A5 | Noisy configurations | No |
+| 4 | I1 | IDE performance | No |
+| 5 | R3, C1, C2 | Predictable API, stronger contract | Yes: release as 0.3 / 1.0 |
+| 6 | H1–H6 | Maintainability and release quality | No |
