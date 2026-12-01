@@ -20,6 +20,14 @@ internal static class DiagnosticDescriptors
         helpLinkUri: CrashIssueUrl
     );
 
+    public static readonly DiagnosticDescriptor MemberNotTransferred = new(
+        id: "RDCTX003",
+        title: "Member depends on a method that assigns properties",
+        messageFormat: "'{0}' depends on '{1}', which assigns properties that are init-only in readonly entities. {2}",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public static readonly DiagnosticDescriptor SkippedExternalDbSet = new(
         id: "RDCTX001",
         title: "Readonly DbContext skipping external DbSet",

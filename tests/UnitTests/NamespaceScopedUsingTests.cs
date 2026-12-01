@@ -178,7 +178,7 @@ public class NamespaceScopedUsingTests
         Assert.Equal(NullableAnnotation.Annotated, tags.TypeArgumentNullableAnnotations[0]);
     }
 
-    [Fact(Skip = "REVIEW.md R6: a namespace-scoped import takes precedence over the entity's own namespace in generated code.")]
+    [Fact]
     public void TypesOfTheEntityNamespaceTakePrecedenceOverNamespaceScopedImports()
     {
         var types = """

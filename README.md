@@ -68,14 +68,20 @@ Generated entities keep the nullable reference type annotations of the originals
 
 Rich domain models are supported in part. The following shapes produce a working readonly model:
 
-- private setters, private parameterless constructors, factory methods and behaviour methods (methods are not copied to readonly entities);
-- constructor binding with get-only properties;
+- private setters, private constructors, factory methods and behaviour methods;
+- constructors that take entities or value objects and validate or call domain methods: calls to methods that are not copied are removed, and parameters are assigned to the properties EF Core binds them to;
+- computed properties, operators and value-object equality (`Equals`, `GetHashCode`, `GetEqualityComponents`), together with the methods they call;
+- domain events kept in a backing field and ignored in the model;
+- generic entity base classes such as `Entity<TId>` and `AggregateRoot<TId>`;
 - encapsulated child collections exposed as `IReadOnlyCollection<T>` or `IReadOnlyList<T>` over a backing field, when the child entity's table name is configured explicitly (`ToTable`);
 - strongly typed ids declared as value types (`readonly record struct OrderId(Guid Value)`) with a value conversion;
+- smart enums (enumeration classes) converted with a static factory such as `OrderStatus.FromValue`;
 - references to other aggregates by id;
-- owned value objects (`OwnsOne`) and complex properties, when the entity does not take them as constructor parameters.
+- owned value objects (`OwnsOne`) and complex properties.
 
-Not supported yet: constructors that take entities or value objects as parameters, constructors or computed properties that call domain methods, generic entity base classes (`Entity<TId>`), TPH hierarchies whose derived types have no `DbSet`, strongly typed ids or smart enums declared as classes, and child entities without a `DbSet` that rely on the conventional table name. See [DDD_READINESS_PLAN.md](https://github.com/ycherkes/ReadonlyDbContextGenerator/blob/main/DDD_READINESS_PLAN.md) for the plan.
+Methods are copied to readonly entities only when copied code needs them; behaviour such as `Submit()` is not. A method that assigns properties cannot be copied, because properties are `init`-only in readonly entities; members that depend on one are reported with warning `RDCTX003`.
+
+Not supported yet: TPH hierarchies whose derived types have no `DbSet`, strongly typed ids or smart enums declared as classes and converted with a `ValueConverter` class, and child entities without a `DbSet` that rely on the conventional table name. See [DDD_READINESS_PLAN.md](https://github.com/ycherkes/ReadonlyDbContextGenerator/blob/main/DDD_READINESS_PLAN.md) for the plan.
 
 ## Example
 
