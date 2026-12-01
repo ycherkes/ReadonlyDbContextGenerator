@@ -431,6 +431,139 @@ public class MemberTransferTests
     }
 
     [Fact]
+    public void ConstructorWritesThatInitAccessorsForbidAreRemoved()
+    {
+        // Writes to another instance, or from a lambda, are not allowed on init accessors; they are removed and
+        // do not count as assigning this instance's property.
+        var source = Entity("""
+            public Order() { }
+            public Order(Order other) { other.Number = "changed"; }
+            public Order(string number)
+            {
+                SetNumber(number);
+                Action touch = () => { var created = new Order(); created.Number = "lambda"; };
+                var copy = new Order { Number = "initializer" };
+            }
+            public int Id { get; private set; }
+            public string Number { get; private set; } = "";
+            private void SetNumber(string value) { Number = value; }
+            """);
+
+        var order = GeneratorHarness.RunAndAssertCompiles([source], out var output).GeneratedSource("ReadOnlyOrder.g.cs");
+
+        Assert.DoesNotContain("other.Number", order);
+        Assert.DoesNotContain("created.Number", order);
+        Assert.Contains("Number = \"initializer\"", order);
+        Assert.Equal("A-1", Property(Construct(output, "Sample.Generated.ReadOnlyOrder", "A-1"), "Number"));
+    }
+
+    [Fact]
+    public void ParametersBindToTheNameEfCoreTriesFirst()
+    {
+        var source = Entity("""
+            private Order() { }
+            public Order(string name) { SetName(name); }
+            public int Id { get; private set; }
+            public string Name { get; private set; } = "";
+            public string name { get; private set; } = "";
+            private void SetName(string value) { name = value; }
+            """);
+
+        GeneratorHarness.RunAndAssertCompiles([source], out var output);
+
+        var instance = Construct(output, "Sample.Generated.ReadOnlyOrder", "A");
+        Assert.Equal("A", Property(instance, "name"));
+        Assert.Equal("", Property(instance, "Name"));
+    }
+
+    [Fact]
+    public void EveryConstructionOfAGenericInterfaceKeepsItsImplementation()
+    {
+        var source = Entity("""
+            public int Id { get; private set; }
+            int IValue<int>.Read() => Id;
+            string IValue<string>.Read() => "x";
+            public int Shown => ((IValue<int>)this).Read();
+            """, extraTypes: "public interface IValue<T> { T Read(); }").Replace("public class Order", "public class Order : IValue<int>, IValue<string>");
+
+        var order = GeneratorHarness.RunAndAssertCompiles(source).GeneratedSource("ReadOnlyOrder.g.cs");
+
+        Assert.Contains("int ReadOnlyIValue<int>.Read()", order);
+        Assert.Contains("string ReadOnlyIValue<string>.Read()", order);
+    }
+
+    [Fact]
+    public void MethodsTheCompilerCallsByPatternAreCopied()
+    {
+        var source = Entity("""
+            public int Id { get; private set; }
+            public int Quantity { get; private set; }
+            public void Deconstruct(out int id, out int quantity) { id = Id; quantity = Quantity; }
+            public LineEnumerator GetEnumerator() => new LineEnumerator();
+            public int Sum => Add(this);
+            private static int Add(Order order)
+            {
+                var (id, quantity) = order;
+                var total = id + quantity;
+                foreach (var line in order) total += line;
+                return total;
+            }
+            """, extraTypes: "public struct LineEnumerator { public int Current => 1; public bool MoveNext() => false; }");
+
+        var order = GeneratorHarness.RunAndAssertCompiles(source).GeneratedSource("ReadOnlyOrder.g.cs");
+
+        Assert.Contains("public void Deconstruct(out int id, out int quantity)", order);
+        Assert.Contains("public LineEnumerator GetEnumerator()", order);
+    }
+
+    [Fact]
+    public void StaticConstructorsKeepWhatTheyNeedToInitializeStaticData()
+    {
+        var source = Entity("""
+            public int Id { get; private set; }
+            public Status Status { get; private set; } = Status.Draft;
+            """, extraTypes: """
+            public sealed class Status
+            {
+                public static readonly Status Draft;
+                static Status() { Draft = Create(); }
+                private Status() { }
+                public int Value { get; private set; }
+                private static Status Create() => new Status { Value = 1 };
+            }
+            """);
+
+        GeneratorHarness.RunAndAssertCompiles([source], out var output);
+
+        using var stream = new MemoryStream();
+        Assert.True(output.Emit(stream).Success);
+        var status = Assembly.Load(stream.ToArray()).GetType("Sample.Generated.ReadOnlyStatus", throwOnError: true)!;
+        Assert.NotNull(status.GetField("Draft")!.GetValue(null));
+    }
+
+    [Fact]
+    public void BlockingTravelsALongCallChain()
+    {
+        const int length = 200;
+        var methods = string.Join(Environment.NewLine, Enumerable.Range(1, length - 1)
+            .Select(i => $"private int M{i}() => M{i + 1}();"));
+        var source = Entity($$"""
+            public int Id { get; private set; }
+            public int Hits { get; private set; }
+            public int Value => M1();
+            {{methods}}
+            private int M{{length}}() { Hits++; return Hits; }
+            """, onModelCreating: "protected override void OnModelCreating(ModelBuilder b) => b.Entity<Order>().Ignore(o => o.Value);");
+
+        var result = GeneratorHarness.RunAndAssertCompiles(source);
+
+        Assert.Contains(result.Diagnostics, d => d.Id == "RDCTX003" && d.GetMessage().Contains($"Sample.Order.M{length}()"));
+        var order = result.GeneratedSource("ReadOnlyOrder.g.cs");
+        Assert.Contains("Value => throw new global::System.NotSupportedException", order);
+        Assert.DoesNotContain("M1()", order);
+    }
+
+    [Fact]
     public void GenericBaseClassKeepsItsTypeArguments()
     {
         var source = """

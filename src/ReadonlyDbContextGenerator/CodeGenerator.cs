@@ -62,6 +62,7 @@ internal static class CodeGenerator
                 blocked.Member switch
                 {
                     IPropertySymbol => "Its getter throws NotSupportedException in the readonly entity, and setter statements that call it are removed.",
+                    IMethodSymbol { MethodKind: MethodKind.StaticConstructor } => "Statements that call it are removed from the static constructor of the readonly entity.",
                     null => "The readonly context or configuration that calls it does not compile.",
                     _ => "It is not copied to the readonly entity."
                 }));
@@ -466,14 +467,17 @@ internal static class CodeGenerator
         var keptStatements = PruneStatements(originalStatements, semanticModel, transferPlan);
         var removedStatements = originalStatements.Except(keptStatements).ToList();
 
+        // Only writes to the instance under construction, made by the constructor itself (not by a lambda or
+        // local function it declares), count as assigning the property.
         var assignedMembers = new HashSet<ISymbol>(keptStatements
             .SelectMany(statement => MemberTransferPlan.Operations(statement, semanticModel))
             .SelectMany(operation => operation.DescendantsAndSelf())
             .SelectMany(MemberTransferPlan.AssignmentTargets)
+            .Where(target => !IsInsideLambdaOrLocalFunction(target))
             .Select(target => target switch
             {
-                IPropertyReferenceOperation property => property.Property.OriginalDefinition,
-                IFieldReferenceOperation field => (ISymbol)field.Field.OriginalDefinition,
+                IPropertyReferenceOperation { Instance: IInstanceReferenceOperation } property => property.Property.OriginalDefinition,
+                IFieldReferenceOperation { Instance: IInstanceReferenceOperation } field => (ISymbol)field.Field.OriginalDefinition,
                 _ => null
             })
             .Where(symbol => symbol != null), SymbolEqualityComparer.Default);
@@ -506,6 +510,31 @@ internal static class CodeGenerator
             .WithBody(SyntaxFactory.Block(statements));
     }
 
+    private static bool IsInsideLambdaOrLocalFunction(IOperation operation)
+    {
+        for (var current = operation.Parent; current != null; current = current.Parent)
+        {
+            if (current is IAnonymousFunctionOperation or ILocalFunctionOperation)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Whether the statement writes a property whose setter becomes <c>init</c> in a way an init accessor does
+    /// not allow: on another instance (<c>other.Number = ...</c>), or from a lambda or local function.
+    /// </summary>
+    private static bool WritesInitOnlyPropertyIllegally(SyntaxNode statement, SemanticModel semanticModel, MemberTransferPlan transferPlan) =>
+        MemberTransferPlan.Operations(statement, semanticModel)
+            .SelectMany(operation => operation.DescendantsAndSelf())
+            .SelectMany(MemberTransferPlan.AssignmentTargets)
+            .Any(target => target is IPropertyReferenceOperation reference
+                           && transferPlan.BecomesInitOnly(reference.Property)
+                           && (reference.Instance is not IInstanceReferenceOperation || IsInsideLambdaOrLocalFunction(target)));
+
     private static HashSet<IParameterSymbol> ReferencedParameters(SyntaxNode node, SemanticModel semanticModel) =>
         new(node == null
                 ? []
@@ -515,23 +544,25 @@ internal static class CodeGenerator
             SymbolEqualityComparer.Default);
 
     /// <summary>
-    /// The property EF Core binds a constructor parameter to: the same type, and the parameter name itself or
-    /// prefixed with <c>_</c> or <c>m_</c>, ignoring case (<c>number</c> binds to <c>Number</c>, <c>_number</c>, <c>m_Number</c>).
+    /// The property EF Core binds a constructor parameter to: the same type, and the first of the names EF Core
+    /// tries, matched exactly: <c>name</c>, <c>Name</c>, <c>_name</c>, <c>_Name</c>, <c>m_name</c>, <c>m_Name</c>.
     /// </summary>
     private static IPropertySymbol FindBindableProperty(INamedTypeSymbol entityType, IParameterSymbol parameter)
     {
-        string[] candidateNames = [parameter.Name, "_" + parameter.Name, "m_" + parameter.Name];
-        for (var type = entityType; type != null; type = type.BaseType)
+        var name = parameter.Name;
+        var pascal = char.ToUpperInvariant(name[0]) + name.Substring(1);
+        var candidateNames = new[] { name, pascal, "_" + name, "_" + pascal, "m_" + name, "m_" + pascal }.Distinct(StringComparer.Ordinal);
+
+        foreach (var candidateName in candidateNames)
         {
-            var property = candidateNames
-                .Select(name => type.GetMembers().OfType<IPropertySymbol>().FirstOrDefault(candidate =>
-                    !candidate.IsStatic
-                    && string.Equals(candidate.Name, name, StringComparison.OrdinalIgnoreCase)
-                    && SymbolEqualityComparer.Default.Equals(candidate.Type, parameter.Type)))
-                .FirstOrDefault(candidate => candidate != null);
-            if (property != null)
+            for (var type = entityType; type != null; type = type.BaseType)
             {
-                return property;
+                var property = type.GetMembers(candidateName).OfType<IPropertySymbol>().FirstOrDefault(candidate =>
+                    !candidate.IsStatic && SymbolEqualityComparer.Default.Equals(candidate.Type, parameter.Type));
+                if (property != null)
+                {
+                    return property;
+                }
             }
         }
 
@@ -630,6 +661,7 @@ internal static class CodeGenerator
 
                 var statement = all[i];
                 var remove = transferPlan.ReferencesRemovedMethod(statement, semanticModel)
+                             || WritesInitOnlyPropertyIllegally(statement, semanticModel, transferPlan)
                              || statement.DescendantNodesAndSelf().OfType<SimpleNameSyntax>()
                                  .Any(name => semanticModel.GetSymbolInfo(name).Symbol is { } symbol && removedLocals.Contains(symbol));
                 if (!remove)

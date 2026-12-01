@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Operations;
 using System.Collections.Generic;
@@ -70,6 +71,14 @@ internal sealed class MemberTransferPlan
                && !_transferred.Contains(normalized);
     }
 
+    /// <summary>
+    /// Whether the readonly copy of <paramref name="property"/> has an <c>init</c> accessor where the original has a
+    /// setter. Such a property can only be assigned on <c>this</c>, directly in a constructor or init accessor.
+    /// </summary>
+    public bool BecomesInitOnly(IPropertySymbol property) =>
+        property is { IsStatic: false, SetMethod: { IsInitOnly: false } }
+        && _types.Contains(property.ContainingType.OriginalDefinition);
+
     /// <summary>Whether <paramref name="node"/> calls, references or converts through a method that is not copied.</summary>
     public bool ReferencesRemovedMethod(SyntaxNode node, SemanticModel semanticModel) =>
         node != null && ReferencedMethods(node, semanticModel).Any(IsRemoved);
@@ -102,14 +111,22 @@ internal sealed class MemberTransferPlan
                     case IMethodSymbol method when IsRootMethod(method):
                         roots.AddRange(analysis.Syntaxes(method).Select(syntax => ((ISymbol)Normalize(method), syntax)));
                         break;
+                    case IMethodSymbol { MethodKind: MethodKind.StaticConstructor } staticConstructor:
+                        // Static constructors initialize copied static data, like field initializers.
+                        roots.AddRange(staticConstructor.DeclaringSyntaxReferences.Select(reference => ((ISymbol)staticConstructor, reference.GetSyntax())));
+                        break;
                 }
             }
         }
 
         roots.AddRange(additionalRoots.Select(syntax => ((ISymbol)null, syntax)));
 
-        // Everything reachable from the starting points.
+        // Everything reachable from the starting points. The edges found on the way are kept: a method depends on
+        // the methods it calls, on the methods bound to it by dispatch (copying only part of an override chain or
+        // interface contract does not compile) and on the other operator of a pair the language requires.
         var candidates = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+        var dependencies = new Dictionary<IMethodSymbol, List<IMethodSymbol>>(SymbolEqualityComparer.Default);
+        var rootReferences = new List<List<IMethodSymbol>>();
         var pending = new Queue<IMethodSymbol>();
         foreach (var (member, syntax) in roots)
         {
@@ -118,7 +135,9 @@ internal sealed class MemberTransferPlan
                 Enqueue(rootMethod);
             }
 
-            foreach (var method in analysis.ReferencedGeneratedMethods(syntax))
+            var referenced = analysis.ReferencedGeneratedMethods(syntax).ToList();
+            rootReferences.Add(referenced);
+            foreach (var method in referenced)
             {
                 Enqueue(method);
             }
@@ -127,55 +146,63 @@ internal sealed class MemberTransferPlan
         while (pending.Count > 0)
         {
             var method = pending.Dequeue();
-            foreach (var related in analysis.RelatedMethods(method))
+            var edges = analysis.RelatedMethods(method)
+                .Concat(analysis.Syntaxes(method).SelectMany(analysis.ReferencedGeneratedMethods))
+                .Concat(PairedOperators(method).Select(Normalize))
+                .Distinct(SymbolEqualityComparer.Default)
+                .Cast<IMethodSymbol>()
+                .ToList();
+            dependencies[method] = edges;
+            foreach (var edge in edges)
             {
-                Enqueue(related);
-            }
-
-            foreach (var syntax in analysis.Syntaxes(method))
-            {
-                foreach (var referenced in analysis.ReferencedGeneratedMethods(syntax))
-                {
-                    Enqueue(referenced);
-                }
+                Enqueue(edge);
             }
         }
 
-        // Methods that assign properties are blocked, and so is everything that depends on them: callers,
-        // methods bound to them by dispatch (copying only part of an override chain or interface contract does
-        // not compile) and the other operator of a pair the language requires.
+        // Methods that assign properties are blocked, and so is everything that depends on them, transitively.
+        var dependents = new Dictionary<IMethodSymbol, List<IMethodSymbol>>(SymbolEqualityComparer.Default);
+        foreach (var pair in dependencies)
+        {
+            foreach (var dependency in pair.Value)
+            {
+                if (!dependents.TryGetValue(dependency, out var list))
+                {
+                    dependents[dependency] = list = [];
+                }
+
+                list.Add(pair.Key);
+            }
+        }
+
         var blockedBy = new Dictionary<IMethodSymbol, IMethodSymbol>(SymbolEqualityComparer.Default);
+        var blockedQueue = new Queue<IMethodSymbol>();
         foreach (var method in candidates.Where(analysis.AssignsProperties))
         {
             blockedBy[method] = method;
+            blockedQueue.Enqueue(method);
         }
 
-        bool changed;
-        do
+        while (blockedQueue.Count > 0)
         {
-            changed = false;
-            foreach (var method in candidates.Where(method => !blockedBy.ContainsKey(method)).ToList())
+            var method = blockedQueue.Dequeue();
+            if (!dependents.TryGetValue(method, out var methodDependents))
             {
-                var blocking = analysis.Syntaxes(method)
-                    .SelectMany(analysis.ReferencedGeneratedMethods)
-                    .Concat(analysis.RelatedMethods(method))
-                    .Concat(PairedOperators(method))
-                    .Select(Normalize)
-                    .FirstOrDefault(blockedBy.ContainsKey);
-                if (blocking != null)
-                {
-                    blockedBy[method] = blockedBy[blocking];
-                    changed = true;
-                }
+                continue;
+            }
+
+            foreach (var dependent in methodDependents.Where(dependent => !blockedBy.ContainsKey(dependent)))
+            {
+                blockedBy[dependent] = blockedBy[method];
+                blockedQueue.Enqueue(dependent);
             }
         }
-        while (changed);
 
         var blocked = new List<BlockedMember>();
-        foreach (var (member, syntax) in roots)
+        for (var i = 0; i < roots.Count; i++)
         {
+            var (member, syntax) = roots[i];
             var blocking = (member is IMethodSymbol method && blockedBy.TryGetValue(method, out var own) ? own : null)
-                           ?? analysis.ReferencedGeneratedMethods(syntax).Where(blockedBy.ContainsKey).Select(m => blockedBy[m]).FirstOrDefault();
+                           ?? rootReferences[i].Where(blockedBy.ContainsKey).Select(m => blockedBy[m]).FirstOrDefault();
             if (blocking != null && (member == null || blocked.All(existing => !SymbolEqualityComparer.Default.Equals(existing.Member, member.OriginalDefinition))))
             {
                 blocked.Add(new BlockedMember(member?.OriginalDefinition, blocking, GetLocation(member, syntax)));
@@ -243,6 +270,69 @@ internal sealed class MemberTransferPlan
                 if (method != null)
                 {
                     yield return Normalize(method);
+                }
+
+                if (descendant is IRecursivePatternOperation { DeconstructSymbol: IMethodSymbol deconstruct })
+                {
+                    yield return Normalize(deconstruct);
+                }
+            }
+        }
+
+        // Methods the compiler calls by pattern, which are not invocations in the operation tree.
+        foreach (var syntax in node.DescendantNodesAndSelf())
+        {
+            foreach (var method in PatternMethods(syntax, semanticModel))
+            {
+                yield return Normalize(method);
+            }
+        }
+    }
+
+    /// <summary><c>Deconstruct</c>, <c>GetEnumerator</c>/<c>MoveNext</c>/<c>Current</c>, <c>GetAwaiter</c>/<c>GetResult</c>.</summary>
+    private static IEnumerable<IMethodSymbol> PatternMethods(SyntaxNode syntax, SemanticModel semanticModel)
+    {
+        if (syntax is AssignmentExpressionSyntax { Left: TupleExpressionSyntax or DeclarationExpressionSyntax } or ForEachVariableStatementSyntax)
+        {
+            var pending = new Stack<DeconstructionInfo>();
+            pending.Push(syntax is AssignmentExpressionSyntax assignment
+                ? semanticModel.GetDeconstructionInfo(assignment)
+                : semanticModel.GetDeconstructionInfo((ForEachVariableStatementSyntax)syntax));
+            while (pending.Count > 0)
+            {
+                var info = pending.Pop();
+                if (info.Method != null)
+                {
+                    yield return info.Method;
+                }
+
+                foreach (var nested in info.Nested)
+                {
+                    pending.Push(nested);
+                }
+            }
+        }
+
+        if (syntax is CommonForEachStatementSyntax forEach)
+        {
+            var info = semanticModel.GetForEachStatementInfo(forEach);
+            foreach (var method in new[] { info.GetEnumeratorMethod, info.MoveNextMethod, info.CurrentProperty?.GetMethod, info.DisposeMethod })
+            {
+                if (method != null)
+                {
+                    yield return method;
+                }
+            }
+        }
+
+        if (syntax is AwaitExpressionSyntax awaitExpression)
+        {
+            var info = semanticModel.GetAwaitExpressionInfo(awaitExpression);
+            foreach (var method in new[] { info.GetAwaiterMethod, info.GetResultMethod, info.IsCompletedProperty?.GetMethod })
+            {
+                if (method != null)
+                {
+                    yield return method;
                 }
             }
         }
@@ -405,13 +495,16 @@ internal sealed class MemberTransferPlan
             {
                 if (isInterfaceMethod)
                 {
-                    var constructedInterface = type.AllInterfaces.FirstOrDefault(i =>
-                        SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, containingType.OriginalDefinition));
-                    var constructedMember = constructedInterface?.GetMembers(method.Name)
-                        .FirstOrDefault(m => SymbolEqualityComparer.Default.Equals(m.OriginalDefinition, method));
-                    if (constructedMember != null && type.FindImplementationForInterfaceMember(constructedMember) is IMethodSymbol implementation)
+                    // Every construction of a generic interface (IValue<int>, IValue<string>) has its implementation.
+                    foreach (var constructedInterface in type.AllInterfaces.Where(i =>
+                                 SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, containingType.OriginalDefinition)))
                     {
-                        yield return Normalize(implementation);
+                        var constructedMember = constructedInterface.GetMembers(method.Name)
+                            .FirstOrDefault(m => SymbolEqualityComparer.Default.Equals(m.OriginalDefinition, method));
+                        if (constructedMember != null && type.FindImplementationForInterfaceMember(constructedMember) is IMethodSymbol implementation)
+                        {
+                            yield return Normalize(implementation);
+                        }
                     }
 
                     continue;
