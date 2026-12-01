@@ -19,22 +19,14 @@ internal static class CodeGenerator
     internal static void GenerateReadOnlyCode(SourceProductionContext context, AggregatedInfo info)
     {
         var commonNamespace = GetCommonRootNamespace(info);
-        var generatedTypeNames = CreateGeneratedTypeNames(GetEntityTypes(info.Entities));
-        foreach (var dbContext in info.DbContexts)
-        {
-            generatedTypeNames[dbContext.TypeSymbol] = GetReadonlyTypeName(dbContext.TypeSymbol.Name);
-        }
-
-        // Register entity type configuration classes (e.g. FooEntityConfig -> ReadOnlyFooEntityConfig)
-        // so that references to them (such as `new FooEntityConfig()` inside OnModelCreating) are
-        // rewritten to point at the generated readonly configuration classes instead of the originals.
-        foreach (var config in info.Configurations)
-        {
-            if (config.ConfigType != null)
-            {
-                generatedTypeNames[config.ConfigType] = GetReadonlyTypeName(config.SyntaxNode.Identifier.Text);
-            }
-        }
+        // Entities, contexts and configurations all end up in the same generated namespace, so they get
+        // their names from one map: types with the same short name in different namespaces get distinct
+        // names (ReadOnlyX_Ns_Sub) instead of colliding. Registering configuration classes also makes
+        // references to them (such as `new FooConfig()` inside OnModelCreating) point at the generated
+        // readonly configuration classes instead of the originals.
+        var generatedTypeNames = CreateGeneratedTypeNames(GetEntityTypes(info.Entities)
+            .Concat(info.DbContexts.Select(dbContext => (ITypeSymbol)dbContext.TypeSymbol))
+            .Concat(info.Configurations.Where(config => config.ConfigType != null).Select(config => (ITypeSymbol)config.ConfigType)));
 
         foreach (var dbContext in info.DbContexts)
         {
@@ -55,8 +47,8 @@ internal static class CodeGenerator
 
         foreach (var config in info.Configurations)
         {
-            var readonlyEntityConfigTypeName = GetReadonlyTypeName(config.SyntaxNode.Identifier.Text);
-            var configSyntax = ModifyEntityConfigSyntax(generatedTypeNames, config.SyntaxNode!, info.Compilation, commonNamespace);
+            var readonlyEntityConfigTypeName = GetReadonlyTypeName(config.ConfigType, generatedTypeNames);
+            var configSyntax = ModifyEntityConfigSyntax(generatedTypeNames, config.SyntaxNode!, info.Compilation, commonNamespace, readonlyEntityConfigTypeName);
             context.AddSource($"{GetSourceHintName(config.EntityType, readonlyEntityConfigTypeName)}.g.cs", configSyntax);
         }
 
@@ -159,7 +151,7 @@ internal static class CodeGenerator
         foreach (var type in distinctTypes)
         {
             var suffix = duplicateNames.Contains(type.Name)
-                ? $"_{type.ContainingNamespace.ToDisplayString().Replace('.', '_')}"
+                ? $"_{GetNamespaceIdentifier(type.ContainingNamespace)}"
                 : string.Empty;
             result[type] = $"ReadOnly{type.Name}{suffix}";
         }
@@ -174,8 +166,17 @@ internal static class CodeGenerator
             return generatedName;
         }
 
-        var namespacePart = type?.ContainingNamespace?.ToDisplayString().Replace('.', '_');
+        var namespacePart = type?.ContainingNamespace == null ? null : GetNamespaceIdentifier(type.ContainingNamespace);
         return string.IsNullOrWhiteSpace(namespacePart) ? generatedName : $"{namespacePart}_{generatedName}";
+    }
+
+    /// <summary>
+    /// A namespace as a fragment of an identifier or hint name. The global namespace displays as
+    /// "&lt;global namespace&gt;", which is valid in neither.
+    /// </summary>
+    private static string GetNamespaceIdentifier(INamespaceSymbol namespaceSymbol)
+    {
+        return namespaceSymbol.IsGlobalNamespace ? "global" : namespaceSymbol.ToDisplayString().Replace('.', '_');
     }
 
     private static string GetCommonRootNamespace(AggregatedInfo info)
@@ -335,6 +336,19 @@ internal static class CodeGenerator
                         if (isNullableReference)
                         {
                             newTypeSyntax = SyntaxFactory.NullableType(newTypeSyntax);
+                        }
+
+                        // `List<Post> Posts { get; set; } = new();` would become `IReadOnlyCollection<ReadOnlyPost> Posts
+                        // { get; init; } = new();`, which cannot create an interface. Spell out the concrete type of
+                        // the original declaration instead; its type arguments are already rewritten at this point.
+                        if (isCollection && prop.Initializer?.Value is ImplicitObjectCreationExpressionSyntax implicitCreation)
+                        {
+                            var concreteType = prop.Type is NullableTypeSyntax nullableType ? nullableType.ElementType : prop.Type;
+                            var explicitCreation = SyntaxFactory.ObjectCreationExpression(concreteType.WithoutTrivia())
+                                .WithArgumentList(implicitCreation.ArgumentList)
+                                .WithInitializer(implicitCreation.Initializer)
+                                .WithTriviaFrom(implicitCreation);
+                            prop = prop.WithInitializer(prop.Initializer.WithValue(explicitCreation));
                         }
 
                         prop = prop.WithType(newTypeSyntax);
@@ -1161,9 +1175,8 @@ internal static class CodeGenerator
     }
 
     private static string ModifyEntityConfigSyntax(IReadOnlyDictionary<ITypeSymbol, string> typeNames,
-        ClassDeclarationSyntax configSyntax, Compilation compilation, string commonNamespace)
+        ClassDeclarationSyntax configSyntax, Compilation compilation, string commonNamespace, string readonlyEntityConfigTypeName)
     {
-        var readonlyEntityConfigTypeName = GetReadonlyTypeName(configSyntax.Identifier.Text);
         var newIdentifier = SyntaxFactory.Identifier(readonlyEntityConfigTypeName);
         var sm = compilation.GetSemanticModel(configSyntax.SyntaxTree);
 

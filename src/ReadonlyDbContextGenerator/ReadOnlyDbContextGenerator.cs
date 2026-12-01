@@ -63,7 +63,9 @@ public class ReadOnlyDbContextGenerator : IIncrementalGenerator
                     .Select(group => group.First())
                     .ToImmutableArray();
 
-                var configs = combined.Left.Right.GroupBy(x => x.EntityType, SymbolEqualityComparer.Default)
+                // One entry per configuration class: an entity can have several configurations (applied
+                // together, or in different contexts), and each needs its readonly counterpart.
+                var configs = combined.Left.Right.GroupBy(x => x.ConfigType, SymbolEqualityComparer.Default)
                     .Select(g => g.First())
                     .ToImmutableArray();
 

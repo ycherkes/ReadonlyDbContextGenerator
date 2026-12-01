@@ -13,6 +13,10 @@ public class CollectionNavigationTests
     [InlineData("public HashSet<Line> Lines { get; set; } = new HashSet<Line>();")]
     [InlineData("public IReadOnlySet<Line> Lines { get; set; } = new HashSet<Line>();")]
     [InlineData("public Bag<Line> Lines { get; set; } = new Bag<Line>();")]
+    [InlineData("public List<Line> Lines { get; set; } = new();")]
+    [InlineData("public List<Line>? Lines { get; set; } = new();")]
+    [InlineData("public HashSet<Line> Lines { get; set; } = new(capacity: 4);")]
+    [InlineData("public Bag<Line> Lines { get; set; } = new() { new Line() };")]
     public void RewritesCollectionNavigationToReadOnlyElements(string navigation)
     {
         var source = $$"""
@@ -44,8 +48,41 @@ public class CollectionNavigationTests
 
         var result = GeneratorHarness.RunAndAssertCompiles(source);
 
-        Assert.Contains("IReadOnlyCollection<ReadOnlyLine> Lines", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+        Assert.Matches(@"IReadOnlyCollection<ReadOnlyLine>\??\s+Lines", result.GeneratedSource("ReadOnlyOrder.g.cs"));
         Assert.Contains("public class ReadOnlyLine", result.GeneratedSource("ReadOnlyLine.g.cs"));
+    }
+
+    [Fact]
+    public void SpellsOutTheOriginalCollectionTypeForTargetTypedNew()
+    {
+        var source = """
+            using System.Collections.Generic;
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Sample
+            {
+                public class Order
+                {
+                    public int Id { get; set; }
+                    public List<Line> Lines { get; set; } = new() { new Line { Id = 1 } };
+                }
+
+                public class Line
+                {
+                    public int Id { get; set; }
+                }
+
+                public class ApplicationContext : DbContext
+                {
+                    public DbSet<Order> Orders { get; set; } = null!;
+                }
+            }
+            """;
+
+        var order = GeneratorHarness.RunAndAssertCompiles(source).GeneratedSource("ReadOnlyOrder.g.cs");
+
+        Assert.Contains("IReadOnlyCollection<ReadOnlyLine> Lines { get; init; } = new List<ReadOnlyLine>()", order);
+        Assert.Contains("new ReadOnlyLine", order);
     }
 
     [Fact]

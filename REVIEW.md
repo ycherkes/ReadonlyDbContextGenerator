@@ -33,7 +33,7 @@ Every open finding below was re-checked against the v0.2.9 code. **Verified** me
 **Main risks.**
 
 1. **Silent mismatch between the readonly EF model and the real schema.** It shows up only at runtime, against a real database.
-2. **Rich domain models do not compile or do not map.** Constructors, domain methods, value-object types and generic base classes are the triggers. 11 of 27 DDD scenarios pass.
+2. **Rich domain models do not compile or do not map.** Constructors, domain methods, value-object types and generic base classes are the triggers. 12 of 28 DDD scenarios pass.
 3. **One failure removes all generated code.** Generation has a single output for everything.
 
 ## 2. Open findings
@@ -47,7 +47,6 @@ Priority: **P0** gives a wrong EF model or broken build for common code. **P1** 
 | A1 | P0 | Renaming `X` to `ReadOnlyX` changes names that EF derives from the CLR type name: the table of an entity without a `DbSet` (`ReadOnlyOrderLine` → "no such table"), implicit many-to-many join tables, default TPH discriminator values, shadow FK names of relationships without a navigation. | Verified (DDD #05, #22; improvements assessment probe) | DDD 3.3 |
 | A2 | P0 | Any reference type that has source is treated as an entity. Strongly typed ids declared as classes and smart enums get `ReadOnly` twins, so value converters (`ValueConverter<CustomerId, Guid>`, `OrderStatus.FromValue`) no longer match the property type. Types used only by ignored members (`DomainEvents`) are generated as well. | Verified (DDD #15, #26) | DDD 3.1 |
 | A3 | P1 | TPH derived types referenced only from configuration (`HasValue<CardPayment>`) are not generated, and the readonly model fails to build. | Verified (DDD #14) | DDD 3.2 |
-| A4 | P1 | Configurations are deduplicated by entity type (`GroupBy(x => x.EntityType).First()`), so a second configuration of the same entity is applied with the original, mutable type. | *code* ([ReadOnlyDbContextGenerator.cs:66](src/ReadonlyDbContextGenerator/ReadOnlyDbContextGenerator.cs:66)) | Query model §7.1 |
 | A5 | P2 | Every `IEntityTypeConfiguration<T>` in the project is generated, whether or not a context uses it. This adds noise and moves the computed common namespace. | *code* | Query model §7 |
 
 **Correction kept from the review of the design review.** Entity discovery must keep following navigations, as EF itself does (`DbSet<Blog>` brings in `Post` through `Blog.Posts`). Explicit EF signals such as `Entity<T>`, `HasValue<T>`, `[NotMapped]` and `Ignore` refine the result; they do not replace navigation discovery.
@@ -59,14 +58,12 @@ Priority: **P0** gives a wrong EF model or broken build for common code. **P1** 
 | E1 | P0 | Constructor parameters and bodies are not rewritten. `Customer(Address address) { Address = address; }` assigns `Address` to a `ReadOnlyAddress` property (CS0029). | Verified (DDD #08, #09, #11, #15, #18, #19) | DDD 2.1 |
 | E2 | P0 | Methods are removed, but their callers are kept: constructors calling `SetNumber()` or `AddDomainEvent()`, computed properties calling private helpers, `ValueObject` operators calling `EqualOperator`. Operators keep their original parameter types (CS0563). | Verified (DDD #03, #04, #10, #19) | DDD 2.1, 2.2 |
 | E3 | P1 | A generic entity base class loses its type arguments in the base list (`ReadOnlyOrder : ReadOnlyEntity` instead of `ReadOnlyEntity<int>`). `TypeReferenceRewriter.VisitGenericName` rewrites type arguments but not the generic name itself. | Verified (DDD #12) | DDD 2.3 |
-| E4 | P1 | A target-typed `new()` initializer on a collection navigation does not compile: `List<Post> Posts { get; set; } = new();` becomes `IReadOnlyCollection<ReadOnlyPost> Posts { get; init; } = new();` (CS0144). `= new List<Post>()` works. | Verified | Not yet planned; fits DDD stage 2 |
 | E5 | P2 | Marker interfaces without members (`IAggregateRoot`) are copied as `ReadOnlyIAggregateRoot`. | *code* | DDD 3.1 (optional) |
 
 ### 2.3 Robustness
 
 | ID | P | Finding | Evidence | Planned in |
 |---|---|---|---|---|
-| R1 | P1 | Two contexts with the same name in different namespaces produce the same hint name. The generator then throws, and all generated code disappears. Even with unique hint names, both would land in the one computed namespace (CS0101). Configuration class names are not checked for collisions either. | Verified | Query model §8.3 (one naming policy for entities, contexts, configurations and hint names) |
 | R2 | P1 | There is a single output for everything, so one exception (`RDCTX002`) removes the code for every context. | *code* | Not yet planned: wrap generation of each context separately, then per-context outputs (I1) |
 | R3 | P1 | Generation is global and implicit. Every `DbContext` gets a twin, including test and migration contexts. The namespace is the common prefix of *all* contexts, entities and configurations, so adding an entity in another namespace renames every generated type. There is no way to configure the namespace, prefix or collection type. | *code* | Query model §8.3, §8.4 |
 
@@ -127,6 +124,9 @@ Both limitations are described in the README.
 | `IReadOnlyCollection<T>` (and `ISet`, `IReadOnlySet`) navigations were not recognised, so aggregates mapped mutable child entities. | v0.2.9 |
 | Generated files lost the nullable annotation context. EF inferred different requiredness, `ComplexProperty` failed, and nullable members produced CS8669 warnings. | v0.2.9 |
 | Namespace-scoped usings were dropped from entities, configurations and the primary context. Nested namespace blocks were resolved to their innermost name. | v0.2.9 |
+| A target-typed `new()` on a collection navigation (`List<Post> Posts { get; set; } = new();`) did not compile after the type became `IReadOnlyCollection<ReadOnlyPost>` (CS0144). | v0.2.9 |
+| Contexts or configurations with the same short name in different namespaces produced duplicate hint names, so the generator crashed and all generated code disappeared. They now get distinct names (`ReadOnlyAppDbContext_Sales`), like entities. | v0.2.9 |
+| Configurations were deduplicated by entity type. A second configuration of the same entity was applied with the original, mutable type, which put that type in the readonly model. | v0.2.9 |
 
 The improvements assessment recommended `#nullable enable` in every file. v0.2.9 emits `#nullable enable annotations`, and only where the original code has annotations enabled. The metadata EF needs is kept, without adding warnings to generated code.
 
@@ -134,10 +134,10 @@ The improvements assessment recommended `#nullable enable` in every file. v0.2.9
 
 | # | Items | Why | Breaking |
 |---|---|---|---|
-| 1 | E1, E2, E3, E4 (DDD stage 2) | Common entity code does not compile | Generated members change |
-| 2 | R1, R2 | One collision removes all generated code | No |
+| 1 | E1, E2, E3 (DDD stage 2) | Common entity code does not compile | Generated members change |
+| 2 | R2 | One failure removes all generated code | No |
 | 3 | A2, A3, A1 (DDD stage 3) | Runtime failures against a real schema | Generated types change for converted ids |
-| 4 | A4, A5 | Wrong or noisy configurations | No |
+| 4 | A5 | Noisy configurations | No |
 | 5 | I1 | IDE performance | No |
 | 6 | R3, C1, C2 | Predictable API, stronger contract | Yes: release as 0.3 / 1.0 |
 | 7 | H1–H6 | Maintainability and release quality | No |

@@ -1240,6 +1240,44 @@ public class DddScenarioTests(ITestOutputHelper output)
             }
             """),
 
+        ["27_TwoConfigurationsForOneEntity"] = new(
+            """
+            namespace Shop.Domain
+            {
+                public class Order { private Order() { } public Order(string n) { Number = n; } public int Id { get; private set; } public string Number { get; private set; } = ""; }
+            }
+            namespace Shop.Infrastructure
+            {
+                public class OrderTableConfiguration : IEntityTypeConfiguration<Order>
+                {
+                    public void Configure(EntityTypeBuilder<Order> b) => b.ToTable("orders");
+                }
+                public class OrderColumnsConfiguration : IEntityTypeConfiguration<Order>
+                {
+                    public void Configure(EntityTypeBuilder<Order> b) => b.Property(o => o.Number).HasColumnName("order_number").HasMaxLength(20);
+                }
+                public class ShopContext : DbContext
+                {
+                    protected override void OnConfiguring(DbContextOptionsBuilder ob) => ob.UseSqlite(Db.Connection);
+                    public DbSet<Order> Orders { get; set; } = null!;
+                    protected override void OnModelCreating(ModelBuilder b)
+                    {
+                        b.ApplyConfiguration(new OrderTableConfiguration());
+                        b.ApplyConfiguration(new OrderColumnsConfiguration());
+                    }
+                }
+            }
+            """,
+            $$"""
+            public static class Probe
+            {
+            {{StdProbeFactories}}
+                public static void Seed(DbContext db) { db.Add(new Order("A-1")); db.SaveChanges(); }
+                public static string Read(DbContext db) => string.Join(",", ((ReadOnlyShopContext)db).Orders.Select(o => o.Number));
+                public const string Expected = "A-1";
+            }
+            """),
+
         ["19_RealisticAggregate_eShopStyle"] = new(
             """
             namespace Shop.Domain.SeedWork
