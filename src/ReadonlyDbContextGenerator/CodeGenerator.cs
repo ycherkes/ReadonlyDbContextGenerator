@@ -186,8 +186,8 @@ internal static class CodeGenerator
             .Distinct()
             .ToList();
 
-        allNamespaces.AddRange(info.Entities.Select(e => GetNamespace(e.SyntaxNode)?.Name.ToString()));
-        allNamespaces.AddRange(info.Configurations.Select(c => GetNamespace(c.SyntaxNode)?.Name.ToString()));
+        allNamespaces.AddRange(info.Entities.Select(e => GetFullNamespaceName(e.SyntaxNode)));
+        allNamespaces.AddRange(info.Configurations.Select(c => GetFullNamespaceName(c.SyntaxNode)));
         var distinctNamespaces = allNamespaces.Where(n => n != null).Distinct().ToArray();
 
         if (!distinctNamespaces.Any())
@@ -444,11 +444,12 @@ internal static class CodeGenerator
             }
         }
 
+        // Each partial declaration is emitted to its own file, so it takes the usings of its own file.
         string[] requiredUsings = ["System", "System.Collections.Generic"];
-        var originalEntitySyntax = SyntaxHelper.FindEntityClassOrInterface(entity.Type) ?? entitySyntax;
-        var combinedUsings = CombineUsings(originalEntitySyntax, requiredUsings);
+        var combinedUsings = CombineUsings(entitySyntax, requiredUsings);
 
         var namespaceDeclaration = SyntaxFactory.NamespaceDeclaration(SyntaxFactory.ParseName(commonNamespace))
+            .WithUsings(GetNamespaceScopedUsings(entitySyntax, sm))
             .AddMembers(newEntitySyntax);
 
         var compilationUnit = SyntaxFactory.CompilationUnit()
@@ -456,13 +457,13 @@ internal static class CodeGenerator
             .AddMembers(namespaceDeclaration);
 
         // Return the modified entity code
-        return compilationUnit.NormalizeWhitespace(eol: Environment.NewLine).ToFullString();
+        return WithNullableContext(compilationUnit, entitySyntax, sm).NormalizeWhitespace(eol: Environment.NewLine).ToFullString();
     }
 
     private static List<UsingDirectiveSyntax> CombineUsings(SyntaxNode entitySyntax, string[] requiredUsings)
     {
         var oldUsings = GetCompilationUnit(entitySyntax).Usings;
-        var entityNameSpace = GetNamespace(entitySyntax)?.Name.ToString();
+        var entityNameSpace = GetFullNamespaceName(entitySyntax);
 
         var usings = entityNameSpace == null
             ? requiredUsings
@@ -473,7 +474,7 @@ internal static class CodeGenerator
             .Select(u => SyntaxFactory.UsingDirective(SyntaxFactory.ParseName(u)))
             .ToList();
 
-        missingUsings.AddRange(oldUsings);
+        missingUsings.AddRange(oldUsings.Select(WithoutNullableDirectives));
         missingUsings.Sort((a, b) => string.Compare(a.Name?.ToString(), b.Name?.ToString(), StringComparison.Ordinal));
 
         return missingUsings;
@@ -550,25 +551,18 @@ internal static class CodeGenerator
         return false;
     }
 
-    private static BaseNamespaceDeclarationSyntax GetNamespace(SyntaxNode node)
+    /// <summary>
+    /// The full name of the namespace a declaration is in, including enclosing namespace blocks
+    /// (<c>namespace A { namespace B { ... } }</c> gives <c>A.B</c>), or null for the global namespace.
+    /// </summary>
+    private static string GetFullNamespaceName(SyntaxNode node)
     {
-        var currentNode = node;
+        var names = node.Ancestors().OfType<BaseNamespaceDeclarationSyntax>()
+            .Select(namespaceDeclaration => namespaceDeclaration.Name.ToString())
+            .Reverse()
+            .ToArray();
 
-        while (currentNode != null)
-        {
-            switch (currentNode)
-            {
-                case NamespaceDeclarationSyntax namespaceDeclaration:
-                    return namespaceDeclaration;
-                case FileScopedNamespaceDeclarationSyntax fileScopedNamespace:
-                    return fileScopedNamespace;
-                default:
-                    currentNode = currentNode.Parent;
-                    break;
-            }
-        }
-
-        return null;
+        return names.Length == 0 ? null : string.Join(".", names);
     }
 
     private static CompilationUnitSyntax GetCompilationUnit(SyntaxNode node)
@@ -815,15 +809,18 @@ internal static class CodeGenerator
 
         public override SyntaxNode VisitConstructorDeclaration(ConstructorDeclarationSyntax node)
         {
+            // Visit the original node first: its descendants must still belong to the semantic model's
+            // syntax tree. Renaming first and visiting afterwards makes every GetSymbolInfo call in the
+            // constructor (parameters, base(...) arguments, body) throw "Syntax node is not within syntax tree".
+            var rewritten = (ConstructorDeclarationSyntax)base.VisitConstructorDeclaration(node);
+
             if (!typeNames.TryGetValue(model.GetDeclaredSymbol(node)?.ContainingType.OriginalDefinition, out var readonlyName))
             {
-                return base.VisitConstructorDeclaration(node);
+                return rewritten;
             }
 
-            node = node.WithIdentifier(SyntaxFactory.Identifier(readonlyName)
+            return rewritten.WithIdentifier(SyntaxFactory.Identifier(readonlyName)
                 .WithTriviaFrom(node.Identifier));
-
-            return base.VisitConstructorDeclaration(node);
         }
 
         public override SyntaxNode VisitGenericName(GenericNameSyntax node)
@@ -937,6 +934,7 @@ internal static class CodeGenerator
         var combinedUsings = CombineUsings(dbContextSyntax, requiredUsings).ToArray();
 
         var namespaceDeclaration = SyntaxFactory.NamespaceDeclaration(SyntaxFactory.ParseName(commonNamespace))
+            .WithUsings(GetNamespaceScopedUsings(dbContextSyntax, sm))
             .WithTrailingTrivia(SyntaxFactory.CarriageReturnLineFeed)
             .AddMembers(newDbContextSyntax)
             .NormalizeWhitespace();
@@ -945,7 +943,7 @@ internal static class CodeGenerator
             .AddUsings(combinedUsings)
             .AddMembers(namespaceDeclaration);
 
-        return compilationUnit;
+        return WithNullableContext(compilationUnit, dbContextSyntax, sm);
     }
 
     /// <summary>
@@ -965,14 +963,77 @@ internal static class CodeGenerator
             .WithMembers(SyntaxFactory.List(GetCopiedContextMembers(dbContext, rewritten)));
 
         var namespaceDeclaration = SyntaxFactory.NamespaceDeclaration(SyntaxFactory.ParseName(commonNamespace))
-            // Keep alias shadowing, but resolve relative targets before relocating the namespace.
-            .WithUsings(SyntaxFactory.List((GetNamespace(declaration)?.Usings ?? default)
-                .Select(directive => QualifyUsingDirective(directive, semanticModel))))
+            .WithUsings(GetNamespaceScopedUsings(declaration, semanticModel))
             .AddMembers(part);
 
-        return SyntaxFactory.CompilationUnit()
+        var compilationUnit = SyntaxFactory.CompilationUnit()
             .AddUsings(CombineUsings(declaration, ["Microsoft.EntityFrameworkCore"]).ToArray())
             .AddMembers(namespaceDeclaration);
+
+        return WithNullableContext(compilationUnit, declaration, semanticModel);
+    }
+
+    /// <summary>
+    /// Using directives declared inside the namespaces that enclose <paramref name="declaration"/>.
+    /// They are placed inside the generated namespace so that alias shadowing keeps working, and their
+    /// targets are fully qualified because the generated code lives in a different namespace, where a
+    /// relative target could resolve differently. When nested namespaces declare the same alias or import,
+    /// the innermost one wins, as it does in the original code.
+    /// </summary>
+    private static SyntaxList<UsingDirectiveSyntax> GetNamespaceScopedUsings(SyntaxNode declaration, SemanticModel semanticModel)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<UsingDirectiveSyntax>();
+
+        // Ancestors are enumerated from the innermost namespace outwards.
+        foreach (var namespaceDeclaration in declaration.Ancestors().OfType<BaseNamespaceDeclarationSyntax>())
+        {
+            foreach (var directive in namespaceDeclaration.Usings)
+            {
+                var qualified = WithoutNullableDirectives(QualifyUsingDirective(directive, semanticModel));
+                var key = qualified.Alias != null
+                    ? "alias " + qualified.Alias.Name.Identifier.ValueText
+                    : (qualified.StaticKeyword.IsKind(SyntaxKind.StaticKeyword) ? "static " : "") + qualified.Name;
+                if (seen.Add(key))
+                {
+                    result.Add(qualified);
+                }
+            }
+        }
+
+        result.Reverse();
+        return SyntaxFactory.List(result);
+    }
+
+    /// <summary>
+    /// A <c>#nullable</c> directive at the top of the original file is leading trivia of its first using.
+    /// Copying it along with the (re-sorted) usings would place it at an arbitrary point of the generated
+    /// file; the nullable context is set explicitly by <see cref="WithNullableContext"/> instead.
+    /// </summary>
+    private static UsingDirectiveSyntax WithoutNullableDirectives(UsingDirectiveSyntax directive)
+    {
+        var trivia = directive.GetLeadingTrivia();
+        var filtered = trivia.Where(t => !t.IsKind(SyntaxKind.NullableDirectiveTrivia)).ToArray();
+        return filtered.Length == trivia.Count ? directive : directive.WithLeadingTrivia(filtered);
+    }
+
+    /// <summary>
+    /// Generated sources are compiled with nullable annotations disabled unless they say otherwise.
+    /// EF Core reads nullable reference type metadata to decide whether properties, navigations and
+    /// complex properties are required, so the generated types must keep the annotation context of
+    /// the code they were copied from. Only annotations are enabled: warnings in generated code
+    /// would not be actionable for the user.
+    /// </summary>
+    private static CompilationUnitSyntax WithNullableContext(CompilationUnitSyntax compilationUnit, SyntaxNode originalDeclaration, SemanticModel semanticModel)
+    {
+        var nullableContext = semanticModel.GetNullableContext(originalDeclaration.SpanStart);
+        if ((nullableContext & NullableContext.AnnotationsEnabled) == 0)
+        {
+            return compilationUnit;
+        }
+
+        var directive = SyntaxFactory.ParseLeadingTrivia("#nullable enable annotations" + Environment.NewLine);
+        return compilationUnit.WithLeadingTrivia(directive.AddRange(compilationUnit.GetLeadingTrivia()));
     }
 
     private static UsingDirectiveSyntax QualifyUsingDirective(UsingDirectiveSyntax directive, SemanticModel semanticModel)
@@ -1116,6 +1177,7 @@ internal static class CodeGenerator
         var combinedUsings = CombineUsings(configSyntax, ["System.Collections.Generic"]);
 
         var namespaceDeclaration = SyntaxFactory.NamespaceDeclaration(SyntaxFactory.ParseName(commonNamespace))
+            .WithUsings(GetNamespaceScopedUsings(configSyntax, sm))
             .WithTrailingTrivia(SyntaxFactory.CarriageReturnLineFeed)
             .AddMembers(newConfigSyntax)
             .NormalizeWhitespace();
@@ -1124,6 +1186,6 @@ internal static class CodeGenerator
             .AddUsings(combinedUsings.ToArray())
             .AddMembers(namespaceDeclaration);
 
-        return compilationUnit.NormalizeWhitespace(eol: Environment.NewLine).ToFullString();
+        return WithNullableContext(compilationUnit, configSyntax, sm).NormalizeWhitespace(eol: Environment.NewLine).ToFullString();
     }
 }

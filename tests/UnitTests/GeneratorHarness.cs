@@ -36,17 +36,27 @@ internal static class GeneratorHarness
     /// <summary>
     /// Same as <see cref="RunAndAssertCompiles(string, string)"/>, with each source in its own file.
     /// </summary>
-    public static GeneratorRunResult RunAndAssertCompiles(string[] sources, string assemblyName = "GeneratorTest")
+    public static GeneratorRunResult RunAndAssertCompiles(string[] sources, string assemblyName = "GeneratorTest") =>
+        RunAndAssertCompiles(sources, out _, assemblyName);
+
+    /// <summary>
+    /// Same as <see cref="RunAndAssertCompiles(string[], string)"/>, also returning the compilation
+    /// that includes the generated sources, for inspecting generated symbols.
+    /// </summary>
+    public static GeneratorRunResult RunAndAssertCompiles(string[] sources, out Compilation outputCompilation, string assemblyName = "GeneratorTest")
     {
         var compilation = CreateCompilation(assemblyName, sources.Select(Parse).ToArray());
         AssertNoErrors(compilation.GetDiagnostics(), "input source");
 
-        var driver = CreateDriver().RunGeneratorsAndUpdateCompilation(compilation, out var outputCompilation, out var generatorDiagnostics);
+        var driver = CreateDriver().RunGeneratorsAndUpdateCompilation(compilation, out outputCompilation, out var generatorDiagnostics);
         AssertNoErrors(generatorDiagnostics, "generator");
         AssertNoErrors(outputCompilation.GetDiagnostics(), "generated output", outputCompilation);
 
         return driver.GetRunResult().Results.Single();
     }
+
+    public static string GeneratedSource(this GeneratorRunResult result, string hintName) =>
+        Assert.Single(result.GeneratedSources, s => s.HintName == hintName).SourceText.ToString();
 
     private static void AssertNoErrors(IEnumerable<Diagnostic> diagnostics, string stage, Compilation? compilation = null)
     {

@@ -1,0 +1,147 @@
+using Microsoft.CodeAnalysis;
+
+namespace UnitTests;
+
+/// <summary>
+/// Generated types live in a different namespace than the originals, so usings declared inside
+/// namespace blocks must be carried over (fully qualified) for every kind of generated file.
+/// </summary>
+public class NamespaceScopedUsingTests
+{
+    private const string Domain = """
+        namespace Sample.Domain
+        {
+            public readonly record struct WidgetId(System.Guid Value);
+
+            public class Widget
+            {
+                public WidgetId Id { get; set; }
+            }
+        }
+        """;
+
+    [Fact]
+    public void KeepsNamespaceScopedUsingsOfEntityConfigurations()
+    {
+        var source = """
+            using Microsoft.EntityFrameworkCore;
+            using Microsoft.EntityFrameworkCore.Metadata.Builders;
+
+            namespace Sample.Data.Configurations
+            {
+                using Sample.Domain;
+
+                public class WidgetConfiguration : IEntityTypeConfiguration<Widget>
+                {
+                    public void Configure(EntityTypeBuilder<Widget> builder) =>
+                        builder.Property(w => w.Id).HasConversion(id => id.Value, v => new WidgetId(v));
+                }
+            }
+
+            namespace Sample.Data
+            {
+                public class ApplicationContext : DbContext
+                {
+                    public DbSet<Sample.Domain.Widget> Widgets { get; set; } = null!;
+
+                    protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+                        modelBuilder.ApplyConfiguration(new Sample.Data.Configurations.WidgetConfiguration());
+                }
+            }
+            """;
+
+        GeneratorHarness.RunAndAssertCompiles([Domain, source]);
+    }
+
+    [Fact]
+    public void KeepsNamespaceScopedUsingsOfTheContext()
+    {
+        var source = """
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Sample.Data
+            {
+                using Sample.Domain;
+
+                public class ApplicationContext : DbContext
+                {
+                    public DbSet<Widget> Widgets { get; set; } = null!;
+
+                    protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+                        modelBuilder.Entity<Widget>().Property(w => w.Id).HasConversion(id => id.Value, v => new WidgetId(v));
+                }
+            }
+            """;
+
+        GeneratorHarness.RunAndAssertCompiles([Domain, source]);
+    }
+
+    [Fact]
+    public void KeepsNamespaceScopedAliasesOfEntities()
+    {
+        var source = """
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Sample.Domain
+            {
+                using Amount = System.Decimal;
+
+                public class Product
+                {
+                    public int Id { get; set; }
+                    public Amount Price { get; set; }
+                }
+            }
+
+            namespace Sample.Data
+            {
+                public class ApplicationContext : DbContext
+                {
+                    public DbSet<Sample.Domain.Product> Products { get; set; } = null!;
+                }
+            }
+            """;
+
+        GeneratorHarness.RunAndAssertCompiles([source], out var output);
+
+        var price = output.GetTypeByMetadataName("Sample.Generated.ReadOnlyProduct")!.GetMembers("Price").OfType<IPropertySymbol>().Single();
+        Assert.Equal(SpecialType.System_Decimal, price.Type.SpecialType);
+    }
+
+    [Fact]
+    public void ResolvesNestedNamespaceBlocksWithInnermostAliasWinning()
+    {
+        var source = """
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Sample
+            {
+                using Counter = System.Int32;
+
+                namespace Domain
+                {
+                    using Counter = System.Int64;
+
+                    public class Product
+                    {
+                        public int Id { get; set; }
+                        public Counter Views { get; set; }
+                    }
+                }
+
+                namespace Data
+                {
+                    public class ApplicationContext : DbContext
+                    {
+                        public DbSet<Sample.Domain.Product> Products { get; set; } = null!;
+                    }
+                }
+            }
+            """;
+
+        GeneratorHarness.RunAndAssertCompiles([source], out var output);
+
+        var views = output.GetTypeByMetadataName("Sample.Generated.ReadOnlyProduct")!.GetMembers("Views").OfType<IPropertySymbol>().Single();
+        Assert.Equal(SpecialType.System_Int64, views.Type.SpecialType);
+    }
+}

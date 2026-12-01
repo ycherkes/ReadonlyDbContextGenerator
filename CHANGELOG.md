@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## v0.2.9
+- Fixed the generator crashing (`RDCTX002`, which fails the build) for every `DbContext` whose constructor has parameters, such as `MyDbContext(DbContextOptions<MyDbContext> options) : base(options)`. The constructor was renamed before its parameters and body were visited, so the semantic model rejected them as being outside the syntax tree.
+- `IReadOnlyCollection<T>`, `ISet<T>`, `IReadOnlySet<T>`, `HashSet<T>` and custom collections of a single type parameter are now recognised as collection navigations. Previously an encapsulated aggregate collection such as `IReadOnlyCollection<OrderLine> Lines => _lines` kept its original element type, so the readonly model mapped the mutable `OrderLine`. **Behaviour change:** such properties are now generated as `IReadOnlyCollection<ReadOnlyOrderLine>`.
+- Generated entities, contexts and configurations keep the nullable annotation context of the original code (`#nullable enable annotations`). EF Core now infers the same required/optional properties for both models, and `ComplexProperty` mappings no longer fail with "Configuring the complex property ... as optional is not supported". `#nullable` directives are no longer copied into the middle of the generated usings.
+- Using directives declared inside namespace blocks are now kept for entities, entity configurations and the primary context declaration (previously only for additional partial context declarations). Nested namespace blocks (`namespace A { namespace B { ... } }`) are resolved to their full name.
+- Tests: `DddScenarioTests` runs DDD-style models end to end (generation, compilation, EF model build, schema parity with the original context, reading data written by the original context). Scenarios that are not supported yet are tracked as expected failures.
+- Documented limitations (domain in another assembly, `ApplyConfigurationsFromAssembly`) and supported DDD shapes in the README.
+
 ## v0.2.8
 - Fixed namespace-scoped using directives being dropped from additional partial `DbContext` declarations, preserving aliases, namespace imports, and static imports in both block-scoped and file-scoped namespaces.
 - Qualified namespace-relative imports using their original semantic targets so relocating generated partial declarations does not change their resolution.

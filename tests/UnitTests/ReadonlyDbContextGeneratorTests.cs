@@ -590,10 +590,10 @@ public class ReadonlyDbContextGeneratorTests
 
         // Expected generated output for the ReadOnly entity
         var expectedUserReadOnlySource = """
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using MyApp.Entities;
 using System;
-#nullable enable
 using System.Collections.Generic;
 
 namespace MyApp.Entities.Generated
@@ -610,10 +610,10 @@ namespace MyApp.Entities.Generated
 """;
 
         var expectedOrderReadOnlySource = """
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using MyApp.Entities;
 using System;
-#nullable enable
 using System.Collections.Generic;
 
 namespace MyApp.Entities.Generated
@@ -629,10 +629,10 @@ namespace MyApp.Entities.Generated
 
         // Expected generated output for the ReadonlyDbContext
         var expectedReadonlyDbContextSource = """
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using MyApp.Entities;
 using System;
-#nullable enable
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -677,7 +677,6 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using MyApp.Entities;
 using System;
-#nullable enable
 using System.Collections.Generic;
 using System.Linq;
 
@@ -827,10 +826,10 @@ namespace MyApp.Entities.Generated
                              """;
 
         var expectedDbContext = """
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using MyApp.Entities;
 using System;
-#nullable enable
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -952,10 +951,10 @@ namespace MyApp.Entities.Generated
                           """;
 
         var expectedDepartment = """
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using MyApp.Entities;
 using System;
-#nullable enable
 using System.Collections.Generic;
 
 namespace MyApp.Entities.Generated
@@ -974,10 +973,10 @@ namespace MyApp.Entities.Generated
 """;
 
         var expectedDbContext = """
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using MyApp.Entities;
 using System;
-#nullable enable
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -1021,7 +1020,6 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using MyApp.Entities;
 using System;
-#nullable enable
 using System.Collections.Generic;
 using System.Linq;
 
@@ -1099,10 +1097,10 @@ namespace MyApp.Entities.Generated
                           """;
 
         var expectedTranslation = """
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using MyApp.Entities;
 using System;
-#nullable enable
 using System.Collections.Generic;
 
 namespace MyApp.Entities.Generated
@@ -1117,10 +1115,10 @@ namespace MyApp.Entities.Generated
 """;
 
         var expectedSettingKey = """
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using MyApp.Entities;
 using System;
-#nullable enable
 using System.Collections.Generic;
 
 namespace MyApp.Entities.Generated
@@ -1133,10 +1131,10 @@ namespace MyApp.Entities.Generated
 """;
 
         var expectedDbContext = """
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using MyApp.Entities;
 using System;
-#nullable enable
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -1180,7 +1178,6 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using MyApp.Entities;
 using System;
-#nullable enable
 using System.Collections.Generic;
 using System.Linq;
 
@@ -1262,7 +1259,7 @@ namespace MyApp.Entities.Generated
                           """;
 
         var expectedOrder = """
-#nullable enable
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using MyApp.Entities;
 using System;
@@ -1278,7 +1275,7 @@ namespace MyApp.Entities.Generated
 """;
 
         var expectedShippingAddress = """
-#nullable enable
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using MyApp.Entities;
 using System;
@@ -1294,7 +1291,7 @@ namespace MyApp.Entities.Generated
 """;
 
         var expectedDbContext = """
-#nullable enable
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using MyApp.Entities;
 using System;
@@ -1341,7 +1338,6 @@ namespace MyApp.Entities.Generated
 """;
 
         var expectedInterface = """
-#nullable enable
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using MyApp.Entities;
