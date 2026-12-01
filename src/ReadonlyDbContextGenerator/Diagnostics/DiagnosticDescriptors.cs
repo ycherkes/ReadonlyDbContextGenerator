@@ -12,7 +12,7 @@ internal static class DiagnosticDescriptors
     public static readonly DiagnosticDescriptor GeneratorCrash = new(
         "RDCTX002",
         "Generator crash",
-        "Unhandled exception while generating readonly DbContext: '{0}'",
+        "Unhandled exception while generating {0}; it was skipped, other readonly types are still generated: '{1}'",
         "SourceGeneration",
         DiagnosticSeverity.Error,
         isEnabledByDefault: true,

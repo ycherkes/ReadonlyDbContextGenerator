@@ -140,8 +140,7 @@ public class DddScenarioTests(ITestOutputHelper output)
             return report;
         }
 
-        var driverResult = GeneratorHarness.CreateDriver().RunGeneratorsAndUpdateCompilation(input, out var outputCompilation, out var genDiagnostics);
-        var genException = driverResult.GetRunResult().Results.Single().Exception;
+        GeneratorHarness.CreateDriver().RunGeneratorsAndUpdateCompilation(input, out var outputCompilation, out var genDiagnostics);
         if (Environment.GetEnvironmentVariable("DDD_PROBE_DUMP") is { } dumpDir)
         {
             var dir = Path.Combine(dumpDir, name);
@@ -149,10 +148,6 @@ public class DddScenarioTests(ITestOutputHelper output)
             File.WriteAllText(Path.Combine(dir, "_input.cs"), input.SyntaxTrees.Single().ToString());
             foreach (var tree in outputCompilation.SyntaxTrees.Where(t => t.FilePath.EndsWith(".g.cs", StringComparison.Ordinal)))
                 File.WriteAllText(Path.Combine(dir, Path.GetFileName(tree.FilePath)), tree.ToString());
-        }
-        if (genException != null)
-        {
-            report.Notes.Add("generator exception stack: " + FirstLines(genException.StackTrace ?? "", 6));
         }
         foreach (var d in genDiagnostics)
         {

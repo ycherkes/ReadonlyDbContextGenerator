@@ -60,7 +60,7 @@ internal static class GeneratorHarness
 
     private static void AssertNoErrors(IEnumerable<Diagnostic> diagnostics, string stage, Compilation? compilation = null)
     {
-        // CS8785: the generator threw (Debug builds rethrow). RDCTX002: crash reported as a diagnostic.
+        // CS8785: the generator threw. RDCTX002: a crash caught and reported as a diagnostic (with its stack trace).
         var errors = diagnostics
             .Where(d => d.Severity == DiagnosticSeverity.Error || d.Id is "CS8785" or "RDCTX002")
             .ToArray();

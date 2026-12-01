@@ -82,16 +82,16 @@ public class ReadOnlyDbContextGenerator : IIncrementalGenerator
                 return;
             }
 
+            // Failures of single entities, configurations and contexts are isolated inside GenerateReadOnlyCode;
+            // this catches failures of the shared steps (naming, namespace) that every item depends on.
+            // The diagnostic carries the stack trace, so the exception is not rethrown in Debug builds either.
             try
             {
                 CodeGenerator.GenerateReadOnlyCode(spc, aggregated);
             }
-            catch (Exception e)
+            catch (Exception e) when (e is not OperationCanceledException)
             {
-                CrashDiagnosticsReporter.Report(spc, e);
-#if DEBUG
-                throw;
-#endif
+                spc.ReportDiagnostic(CrashDiagnosticsReporter.Create(e, "the readonly DbContext code", Location.None));
             }
         });
     }

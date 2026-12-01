@@ -43,35 +43,54 @@ internal static class CodeGenerator
             }
         }
 
-        var processedTypes = GenerateReadOnlyEntities(context, info, commonNamespace, generatedTypeNames);
+        // Each entity, configuration and context is generated in isolation: a failure is reported for
+        // that item and the others are still generated.
+        var output = new IsolatedSourceOutput(context);
+
+        GenerateReadOnlyEntities(output, info, commonNamespace, generatedTypeNames);
 
         foreach (var config in info.Configurations)
         {
-            var readonlyEntityConfigTypeName = GetReadonlyTypeName(config.ConfigType, generatedTypeNames);
-            var configSyntax = ModifyEntityConfigSyntax(generatedTypeNames, config.SyntaxNode!, info.Compilation, commonNamespace, readonlyEntityConfigTypeName);
-            context.AddSource($"{GetSourceHintName(config.EntityType, readonlyEntityConfigTypeName)}.g.cs", configSyntax);
+            output.TryAdd($"configuration '{config.ConfigType?.ToDisplayString()}'", config.SyntaxNode.Identifier.GetLocation(), () =>
+            {
+                var readonlyEntityConfigTypeName = GetReadonlyTypeName(config.ConfigType, generatedTypeNames);
+                var configSyntax = ModifyEntityConfigSyntax(generatedTypeNames, config.SyntaxNode!, info.Compilation, commonNamespace, readonlyEntityConfigTypeName);
+                return [($"{GetSourceHintName(config.EntityType, readonlyEntityConfigTypeName)}.g.cs", configSyntax)];
+            });
         }
 
         foreach (var dbContext in info.DbContexts)
         {
-            var readonlyDbContextName = GetReadonlyTypeName(dbContext.TypeSymbol, generatedTypeNames);
-            var queryableSets = GetQueryableSets(dbContext, generatedTypeNames);
-
-            var readOnlyDbContextCode = ModifyDbContextSyntax(dbContext, dbContext.SyntaxNode!, info.Compilation, commonNamespace, generatedTypeNames, queryableSets);
-            context.AddSource($"{readonlyDbContextName}.g.cs", readOnlyDbContextCode.NormalizeWhitespace(eol: Environment.NewLine).ToFullString());
-
-            // Other partial declarations get their own files: usings (and aliases) are scoped to a file,
-            // so merging them into one compilation unit could change or break their meaning.
-            var otherDeclarations = GetOtherPartialDeclarations(dbContext.TypeSymbol, dbContext.SyntaxNode!);
-            for (var i = 0; i < otherDeclarations.Count; i++)
-            {
-                var partCode = GenerateDbContextPartSyntax(dbContext, otherDeclarations[i], info.Compilation, commonNamespace, generatedTypeNames);
-                context.AddSource($"{readonlyDbContextName}.{i + 1}.g.cs", partCode.NormalizeWhitespace(eol: Environment.NewLine).ToFullString());
-            }
-
-            var readOnlyInterfaceCode = GenerateReadOnlyDbContextInterface(readonlyDbContextName, dbContext, commonNamespace, queryableSets);
-            context.AddSource($"I{readonlyDbContextName}.g.cs", readOnlyInterfaceCode);
+            output.TryAdd($"context '{dbContext.TypeSymbol.ToDisplayString()}'", dbContext.SyntaxNode.Identifier.GetLocation(),
+                () => GenerateDbContextSources(dbContext, info, commonNamespace, generatedTypeNames));
         }
+    }
+
+    private static IEnumerable<(string HintName, string Source)> GenerateDbContextSources(DbContextInfo dbContext, AggregatedInfo info,
+        string commonNamespace, Dictionary<ITypeSymbol, string> generatedTypeNames)
+    {
+        var readonlyDbContextName = GetReadonlyTypeName(dbContext.TypeSymbol, generatedTypeNames);
+        var queryableSets = GetQueryableSets(dbContext, generatedTypeNames);
+
+        var readOnlyDbContextCode = ModifyDbContextSyntax(dbContext, dbContext.SyntaxNode!, info.Compilation, commonNamespace, generatedTypeNames, queryableSets);
+        var sources = new List<(string, string)>
+        {
+            ($"{readonlyDbContextName}.g.cs", readOnlyDbContextCode.NormalizeWhitespace(eol: Environment.NewLine).ToFullString())
+        };
+
+        // Other partial declarations get their own files: usings (and aliases) are scoped to a file,
+        // so merging them into one compilation unit could change or break their meaning.
+        var otherDeclarations = GetOtherPartialDeclarations(dbContext.TypeSymbol, dbContext.SyntaxNode!);
+        for (var i = 0; i < otherDeclarations.Count; i++)
+        {
+            var partCode = GenerateDbContextPartSyntax(dbContext, otherDeclarations[i], info.Compilation, commonNamespace, generatedTypeNames);
+            sources.Add(($"{readonlyDbContextName}.{i + 1}.g.cs", partCode.NormalizeWhitespace(eol: Environment.NewLine).ToFullString()));
+        }
+
+        var readOnlyInterfaceCode = GenerateReadOnlyDbContextInterface(readonlyDbContextName, dbContext, commonNamespace, queryableSets);
+        sources.Add(($"I{readonlyDbContextName}.g.cs", readOnlyInterfaceCode));
+
+        return sources;
     }
 
     /// <summary>
@@ -220,7 +239,7 @@ internal static class CodeGenerator
         return prefix + ".Generated";
     }
 
-    private static HashSet<ITypeSymbol> GenerateReadOnlyEntities(SourceProductionContext context, AggregatedInfo info, string commonNamespace,
+    private static void GenerateReadOnlyEntities(IsolatedSourceOutput output, AggregatedInfo info, string commonNamespace,
         Dictionary<ITypeSymbol, string> generatedTypeNames)
     {
         var processedEntities = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
@@ -238,25 +257,32 @@ internal static class CodeGenerator
                 .OfType<TypeDeclarationSyntax>()
                 .ToArray();
 
-            foreach (var declaration in declarations)
+            // All partial declarations of an entity are one item: a missing part would break the others.
+            output.TryAdd(EntityItem(entity.Type), GetIdentifierLocation(declarations.FirstOrDefault()), () =>
             {
-                var declarationInfo = new EntityInfo
+                var sources = new List<(string, string)>();
+                foreach (var declaration in declarations)
                 {
-                    Type = entity.Type,
-                    NavigationProperties = entity.NavigationProperties,
-                    DbSetProperty = entity.DbSetProperty,
-                    SyntaxNode = declaration
-                };
-                var readonlyFileName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
-                var readOnlyEntityCode = ModifyEntitySyntax(declarationInfo, declaration, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames);
-                var sourceHint = GetSourceHintName(entity.Type, readonlyFileName);
-                if (declarations.Length > 1)
-                {
-                    sourceHint = $"{sourceHint}_{Array.IndexOf(declarations, declaration)}";
+                    var declarationInfo = new EntityInfo
+                    {
+                        Type = entity.Type,
+                        NavigationProperties = entity.NavigationProperties,
+                        DbSetProperty = entity.DbSetProperty,
+                        SyntaxNode = declaration
+                    };
+                    var readonlyFileName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
+                    var readOnlyEntityCode = ModifyEntitySyntax(declarationInfo, declaration, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames);
+                    var sourceHint = GetSourceHintName(entity.Type, readonlyFileName);
+                    if (declarations.Length > 1)
+                    {
+                        sourceHint = $"{sourceHint}_{Array.IndexOf(declarations, declaration)}";
+                    }
+
+                    sources.Add(($"{sourceHint}.g.cs", readOnlyEntityCode));
                 }
 
-                context.AddSource($"{sourceHint}.g.cs", readOnlyEntityCode);
-            }
+                return sources;
+            });
         }
 
         while (additionalEntitiesToProcess.Any())
@@ -272,15 +298,21 @@ internal static class CodeGenerator
                     {
                         generatedTypeNames[entity.Type.OriginalDefinition] = GetReadonlyTypeName(entity.Type.Name);
                     }
-                    var readonlyFileName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
-                    var readOnlyEntityCode = ModifyEntitySyntax(entity, entity.SyntaxNode!, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames);
-                    context.AddSource($"{GetSourceHintName(entity.Type, readonlyFileName)}.g.cs", readOnlyEntityCode);
+                    output.TryAdd(EntityItem(entity.Type), GetIdentifierLocation(entity.SyntaxNode), () =>
+                    {
+                        var readonlyFileName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
+                        var readOnlyEntityCode = ModifyEntitySyntax(entity, entity.SyntaxNode!, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames);
+                        return [($"{GetSourceHintName(entity.Type, readonlyFileName)}.g.cs", readOnlyEntityCode)];
+                    });
                 }
             }
         }
-
-        return processedEntities;
     }
+
+    private static string EntityItem(ITypeSymbol type) => $"entity '{type?.ToDisplayString()}'";
+
+    private static Location GetIdentifierLocation(TypeDeclarationSyntax declaration) =>
+        declaration?.Identifier.GetLocation() ?? Location.None;
 
     private static string ModifyEntitySyntax(EntityInfo entity,
         TypeDeclarationSyntax entitySyntax,
