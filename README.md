@@ -55,6 +55,28 @@ This is an application-level guard. EF Core bulk operations such as `ExecuteUpda
 
 The generator supports entities declared in the consuming project, navigation collections, owned types configured with `OwnsOne`, `OwnsMany`, or `Owned`, record entities, and `IEntityTypeConfiguration<T>` implementations. `DbSet` properties whose entity type is defined in another assembly are skipped with diagnostic `RDCTX001`.
 
+Generated entities keep the nullable reference type annotations of the originals, so EF Core infers the same required and optional properties for both models.
+
+## Limitations
+
+| Limitation | What to do instead |
+|---|---|
+| Entities must be declared in the same project as the `DbContext`. A domain model in a separate assembly (for example a Clean Architecture `Domain` project) is skipped with `RDCTX001`. | Keep the entities that the readonly context needs in the project that references the generator. |
+| `modelBuilder.ApplyConfigurationsFromAssembly(typeof(MyDbContext).Assembly)` also finds the generated `ReadOnly*Configuration` classes, which live in the same assembly, so the **original** context maps readonly entities and fails to build its model. | Apply configurations explicitly with `modelBuilder.ApplyConfiguration(new OrderConfiguration())`. The readonly context rewrites these calls to the generated `ReadOnly*Configuration` classes. A predicate passed to `ApplyConfigurationsFromAssembly` does not help: the readonly context copies the same call and would then apply the original configurations to its own model. |
+
+## Domain-driven design models
+
+Rich domain models are supported in part. The following shapes produce a working readonly model:
+
+- private setters, private parameterless constructors, factory methods and behaviour methods (methods are not copied to readonly entities);
+- constructor binding with get-only properties;
+- encapsulated child collections exposed as `IReadOnlyCollection<T>` or `IReadOnlyList<T>` over a backing field, when the child entity's table name is configured explicitly (`ToTable`);
+- strongly typed ids declared as value types (`readonly record struct OrderId(Guid Value)`) with a value conversion;
+- references to other aggregates by id;
+- owned value objects (`OwnsOne`) and complex properties, when the entity does not take them as constructor parameters.
+
+Not supported yet: constructors that take entities or value objects as parameters, constructors or computed properties that call domain methods, generic entity base classes (`Entity<TId>`), TPH hierarchies whose derived types have no `DbSet`, strongly typed ids or smart enums declared as classes, and child entities without a `DbSet` that rely on the conventional table name. See [DDD_READINESS_PLAN.md](https://github.com/ycherkes/ReadonlyDbContextGenerator/blob/main/DDD_READINESS_PLAN.md) for the plan.
+
 ## Example
 
 ### Input
@@ -143,6 +165,8 @@ public partial interface IReadOnlyMyDbContext : IDisposable, IAsyncDisposable
 ```
 
 ## Contributing
+
+Known issues, their status and the plans that address them are listed in [REVIEW.md](https://github.com/ycherkes/ReadonlyDbContextGenerator/blob/main/REVIEW.md).
 
 Contributions are welcome! Please submit issues or pull requests on the [ReadonlyDbContextGenerator](https://github.com/ycherkes/ReadonlyDbContextGenerator).
 

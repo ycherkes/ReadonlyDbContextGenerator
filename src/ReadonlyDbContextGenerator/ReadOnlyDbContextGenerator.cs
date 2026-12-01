@@ -63,7 +63,9 @@ public class ReadOnlyDbContextGenerator : IIncrementalGenerator
                     .Select(group => group.First())
                     .ToImmutableArray();
 
-                var configs = combined.Left.Right.GroupBy(x => x.EntityType, SymbolEqualityComparer.Default)
+                // One entry per configuration class: an entity can have several configurations (applied
+                // together, or in different contexts), and each needs its readonly counterpart.
+                var configs = combined.Left.Right.GroupBy(x => x.ConfigType, SymbolEqualityComparer.Default)
                     .Select(g => g.First())
                     .ToImmutableArray();
 
@@ -80,16 +82,16 @@ public class ReadOnlyDbContextGenerator : IIncrementalGenerator
                 return;
             }
 
+            // Failures of single entities, configurations and contexts are isolated inside GenerateReadOnlyCode;
+            // this catches failures of the shared steps (naming, namespace) that every item depends on.
+            // The diagnostic carries the stack trace, so the exception is not rethrown in Debug builds either.
             try
             {
                 CodeGenerator.GenerateReadOnlyCode(spc, aggregated);
             }
-            catch (Exception e)
+            catch (Exception e) when (e is not OperationCanceledException)
             {
-                CrashDiagnosticsReporter.Report(spc, e);
-#if DEBUG
-                throw;
-#endif
+                spc.ReportDiagnostic(CrashDiagnosticsReporter.Create(e, "the readonly DbContext code", Location.None));
             }
         });
     }

@@ -9,18 +9,17 @@ internal static class CrashDiagnosticsReporter
 {
     private const int MaxCrashDiagnosticLength = 2_000;
 
-    internal static void Report(
-        in SourceProductionContext sourceProductionContext,
-        Exception exception
-    )
+    /// <summary>
+    /// Creates the <c>RDCTX002</c> diagnostic for an exception thrown while generating <paramref name="item"/>.
+    /// The message includes the exception with its stack trace.
+    /// </summary>
+    internal static Diagnostic Create(Exception exception, string item, Location location)
     {
-        sourceProductionContext.ReportDiagnostic(
-            Diagnostic.Create(
-                DiagnosticDescriptors.GeneratorCrash,
-                Location.None,
-                FormatCrashDiagnostic(exception)
-            )
-        );
+        return Diagnostic.Create(
+            DiagnosticDescriptors.GeneratorCrash,
+            location ?? Location.None,
+            item,
+            FormatCrashDiagnostic(exception));
     }
 
     private static string FormatCrashDiagnostic(Exception exception)

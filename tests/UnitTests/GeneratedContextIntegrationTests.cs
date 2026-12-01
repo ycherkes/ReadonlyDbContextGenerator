@@ -14,8 +14,40 @@ public sealed class RuntimeDbContext(DbContextOptions<RuntimeDbContext> options)
     public DbSet<RuntimeEntity> Entities { get; set; } = null!;
 }
 
+// A classic (non-primary) constructor: the shape most real contexts use.
+public sealed class ClassicConstructorDbContext : DbContext
+{
+    public ClassicConstructorDbContext(DbContextOptions<ClassicConstructorDbContext> options) : base(options)
+    {
+    }
+
+    public DbSet<RuntimeEntity> Entities { get; set; } = null!;
+}
+
 public class GeneratedContextIntegrationTests
 {
+    [Fact]
+    public async Task GeneratedContextWithClassicConstructorReadsDataWrittenByTheOriginalContext()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+
+        await using (var original = new ClassicConstructorDbContext(
+                         new DbContextOptionsBuilder<ClassicConstructorDbContext>().UseSqlite(connection).Options))
+        {
+            await original.Database.EnsureCreatedAsync();
+            original.Entities.Add(new RuntimeEntity { Name = "Written by the original context" });
+            await original.SaveChangesAsync();
+        }
+
+        await using var context = new Generated.ReadOnlyClassicConstructorDbContext(
+            new DbContextOptionsBuilder<Generated.ReadOnlyClassicConstructorDbContext>().UseSqlite(connection).Options);
+
+        var entity = await context.Entities.SingleAsync();
+
+        Assert.Equal("Written by the original context", entity.Name);
+    }
+
     [Fact]
     public async Task GeneratedContextBuildsItsModelQueriesDataAndBlocksAllSaveOperations()
     {
