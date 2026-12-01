@@ -141,6 +141,37 @@ public class NameCollisionTests
     }
 
     [Fact]
+    public void NumberedNamesSkipNamesThatAreAlreadyTaken()
+    {
+        // A.B.C and A_B.C both flatten to ReadOnlyC_A_B; ReadOnlyC_A_B_2 already belongs to A_B_2.C.
+        var source = """
+            using Microsoft.EntityFrameworkCore;
+
+            namespace A_B { public class C { public int Id { get; set; } public string First { get; set; } = ""; } }
+            namespace A_B_2 { public class C { public int Id { get; set; } public string Second { get; set; } = ""; } }
+
+            namespace A
+            {
+                public class B { public class C { public int Id { get; set; } public string Third { get; set; } = ""; } }
+
+                public class ApplicationContext : DbContext
+                {
+                    public DbSet<A_B.C> Firsts { get; set; } = null!;
+                    public DbSet<A_B_2.C> Seconds { get; set; } = null!;
+                    public DbSet<B.C> Thirds { get; set; } = null!;
+                }
+            }
+            """;
+
+        var result = GeneratorHarness.RunAndAssertCompiles(source);
+
+        var context = result.GeneratedSource("ReadOnlyApplicationContext.g.cs");
+        Assert.Contains("DbSet<ReadOnlyC_A_B> Thirds", context);
+        Assert.Contains("DbSet<ReadOnlyC_A_B_2> Seconds", context);
+        Assert.Contains("DbSet<ReadOnlyC_A_B_3> Firsts", context);
+    }
+
+    [Fact]
     public void ConfigurationsWithTheSameNameInDifferentNamespacesGetDistinctNames()
     {
         var source = """

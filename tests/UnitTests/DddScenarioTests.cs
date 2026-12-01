@@ -67,33 +67,42 @@ public class DddScenarioTests(ITestOutputHelper output)
 
         if (KnownIssues.TryGetValue(name, out var knownIssue))
         {
-            output.WriteLine("Known issue: " + knownIssue);
-            Assert.False(report.Passed, $"Scenario '{name}' passes now: remove it from {nameof(KnownIssues)} ({knownIssue}).");
+            output.WriteLine("Known issue: " + knownIssue.Plan);
+            Assert.False(report.Passed, $"Scenario '{name}' passes now: remove it from {nameof(KnownIssues)} ({knownIssue.Plan}).");
+            Assert.True(report.Stage == knownIssue.Stage && report.ToString().Contains(knownIssue.Fingerprint),
+                $"Scenario '{name}' fails differently than recorded in {nameof(KnownIssues)} " +
+                $"(expected stage '{knownIssue.Stage}' with '{knownIssue.Fingerprint}'):{Environment.NewLine}{report}");
             return;
         }
 
         Assert.True(report.Passed, report.ToString());
     }
 
-    /// <summary>Scenarios that are expected to fail, with the DDD_READINESS_PLAN.md item that fixes them.</summary>
-    private static readonly Dictionary<string, string> KnownIssues = new()
+    /// <summary>
+    /// Scenarios that are expected to fail, with the DDD_READINESS_PLAN.md item that fixes them, the stage at which
+    /// they fail and a fragment of the error. A scenario that starts failing at another stage or with another error
+    /// fails the test, so a new regression cannot hide behind a known issue.
+    /// </summary>
+    private sealed record KnownIssue(string Plan, string Stage, string Fingerprint);
+
+    private static readonly Dictionary<string, KnownIssue> KnownIssues = new()
     {
-        ["03_ConstructorCallsDomainMethod"] = "2.1: constructor bodies call removed methods",
-        ["04_ComputedPropertyUsesDomainMethod"] = "2.2: computed property calls a removed method",
-        ["05_EncapsulatedCollection_BackingField_NoDbSetForChild"] = "3.3: convention table name of a child entity without DbSet",
-        ["08_StronglyTypedId_RecordClass_ValueConverterClass"] = "2.1, 3.1: constructor parameter types; converted id treated as entity",
-        ["09_ValueObject_OwnsOne_PrivateCtor_Equality"] = "2.1: constructor parameter types are not rewritten",
-        ["10_ValueObject_BaseClass_WithOperators"] = "2.1, 2.2: constructor parameter types; operators and the methods they call",
-        ["11_ComplexProperty_RecordValueObject"] = "2.1: constructor parameter types are not rewritten",
-        ["12_GenericEntityBase_DomainEvents_AggregateRootMarker"] = "2.3: generic base type loses its type arguments",
-        ["14_TphInheritance_DerivedTypesWithoutDbSet"] = "3.2, 3.3: derived types are not discovered; discriminator values",
-        ["15_SmartEnum_EnumerationClass_Conversion"] = "2.1, 3.1: constructor parameter types; converted type treated as entity",
-        ["16_ApplyConfigurationsFromAssembly"] = "won't fix: documented limitation (README)",
-        ["17_DomainInSeparateAssembly_CleanArchitecture"] = "won't fix: documented limitation (README)",
-        ["18_ChildEntity_InternalSetters_ParentBackReference"] = "2.1: constructor parameter types are not rewritten",
-        ["19_RealisticAggregate_eShopStyle"] = "2.1, 2.2: constructor parameter types; AddDomainEvent in constructor",
-        ["22_EncapsulatedCollection_IReadOnlyList_ConventionTableName"] = "3.3: convention table name of a child entity without DbSet",
-        ["26_StronglyTypedId_RecordClass_NoEntityCtor_ConverterClass"] = "3.1: converted id treated as entity",
+        ["03_ConstructorCallsDomainMethod"] = new("2.1: constructor bodies call removed methods", "generated code does not compile", "The name 'SetNumber' does not exist"),
+        ["04_ComputedPropertyUsesDomainMethod"] = new("2.2: computed property calls a removed method", "generated code does not compile", "The name 'ApplyTax' does not exist"),
+        ["05_EncapsulatedCollection_BackingField_NoDbSetForChild"] = new("3.3: convention table name of a child entity without DbSet", "read side query", "no such table: ReadOnlyOrderLine"),
+        ["08_StronglyTypedId_RecordClass_ValueConverterClass"] = new("2.1, 3.1: constructor parameter types; converted id treated as entity", "generated code does not compile", "Cannot implicitly convert type 'Shop.Domain.CustomerId'"),
+        ["09_ValueObject_OwnsOne_PrivateCtor_Equality"] = new("2.1: constructor parameter types are not rewritten", "generated code does not compile", "Cannot implicitly convert type 'Shop.Domain.Address'"),
+        ["10_ValueObject_BaseClass_WithOperators"] = new("2.1, 2.2: constructor parameter types; operators and the methods they call", "generated code does not compile", "CS0563"),
+        ["11_ComplexProperty_RecordValueObject"] = new("2.1: constructor parameter types are not rewritten", "generated code does not compile", "Cannot implicitly convert type 'Shop.Domain.Address'"),
+        ["12_GenericEntityBase_DomainEvents_AggregateRootMarker"] = new("2.3: generic base type loses its type arguments", "generated code does not compile", "CS0305"),
+        ["14_TphInheritance_DerivedTypesWithoutDbSet"] = new("3.2, 3.3: derived types are not discovered; discriminator values", "readonly EF model build", "doesn't derive from 'ReadOnlyPayment'"),
+        ["15_SmartEnum_EnumerationClass_Conversion"] = new("2.1, 3.1: constructor parameter types; converted type treated as entity", "generated code does not compile", "Cannot implicitly convert type 'Shop.Domain.OrderStatus'"),
+        ["16_ApplyConfigurationsFromAssembly"] = new("won't fix: documented limitation (README)", "write side (original context) setup", "Cannot use table 'orders' for entity type 'ReadOnlyOrder'"),
+        ["17_DomainInSeparateAssembly_CleanArchitecture"] = new("won't fix: documented limitation (README)", "read-side usage does not compile", "RDCTX001"),
+        ["18_ChildEntity_InternalSetters_ParentBackReference"] = new("2.1: constructor parameter types are not rewritten", "generated code does not compile", "Cannot implicitly convert type 'Shop.Domain.Order'"),
+        ["19_RealisticAggregate_eShopStyle"] = new("2.1, 2.2: constructor parameter types; AddDomainEvent in constructor", "generated code does not compile", "Cannot implicitly convert type 'Shop.Domain.Orders.Address'"),
+        ["22_EncapsulatedCollection_IReadOnlyList_ConventionTableName"] = new("3.3: convention table name of a child entity without DbSet", "read side query", "no such table: ReadOnlyOrderLine"),
+        ["26_StronglyTypedId_RecordClass_NoEntityCtor_ConverterClass"] = new("3.1: converted id treated as entity", "readonly EF model build", "Converter for model type 'CustomerId' cannot be used"),
     };
 
     private sealed record Scenario(string Domain, string Probe, string? SeparateDomainAssembly = null);

@@ -85,6 +85,48 @@ public class CollectionNavigationTests
         Assert.Contains("new ReadOnlyLine", order);
     }
 
+    [Theory]
+    [InlineData("private readonly ISet<Line> _set = new HashSet<Line>();", "public ISet<Line> Lines => _set;", "ISet<ReadOnlyLine> Lines")]
+    [InlineData("private readonly ICollection<Line> _col = new List<Line>();", "public ICollection<Line> Lines => _col;", "ICollection<ReadOnlyLine> Lines")]
+    [InlineData("private readonly List<Line> _all = new();", "public IEnumerable<Line> Lines => _all.Where(l => l.Id > 0);", "IEnumerable<ReadOnlyLine> Lines")]
+    [InlineData("private readonly ISet<Line> _set = new HashSet<Line>();", "public ISet<Line> Lines { get { if (_set.Count > 0) { return _set; } return _set; } }", "ISet<ReadOnlyLine> Lines")]
+    [InlineData("private List<Line> _lines = new();", "public ICollection<Line> Lines { get => _lines; set => _lines = (List<Line>)value; }", "ICollection<ReadOnlyLine> Lines")]
+    [InlineData("private readonly List<Line> _lines = new();", "public IEnumerable<Line> Lines => _lines;", "IReadOnlyCollection<ReadOnlyLine> Lines")]
+    [InlineData("private readonly List<Line> _lines = new();", "public IList<Line> Lines { get { return _lines; } }", "IReadOnlyCollection<ReadOnlyLine> Lines")]
+    public void KeepsTheCollectionTypeWhenItsValuesAreNotReadOnlyCollections(string field, string navigation, string expected)
+    {
+        var source = $$"""
+            using System.Collections.Generic;
+            using System.Linq;
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Sample
+            {
+                public class Order
+                {
+                    {{field}}
+                    public int Id { get; set; }
+                    {{navigation}}
+                }
+
+                public class Line
+                {
+                    public int Id { get; set; }
+                }
+
+                public class ApplicationContext : DbContext
+                {
+                    public DbSet<Order> Orders { get; set; } = null!;
+                }
+            }
+            """;
+
+        var result = GeneratorHarness.RunAndAssertCompiles(source);
+
+        Assert.Contains(expected, result.GeneratedSource("ReadOnlyOrder.g.cs"));
+        Assert.Contains("public class ReadOnlyLine", result.GeneratedSource("ReadOnlyLine.g.cs"));
+    }
+
     [Fact]
     public void DoesNotTreatDictionaryAsCollectionOfItsKeys()
     {

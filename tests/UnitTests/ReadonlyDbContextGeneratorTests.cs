@@ -673,6 +673,7 @@ namespace MyApp.Entities.Generated
 
         // Expected generated output for the IReadOnlyDbContext interface
         var expectedIReadOnlyDbContextSource = """
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using MyApp.Entities;
@@ -1016,6 +1017,7 @@ namespace MyApp.Entities.Generated
 """;
 
         var expectedInterface = """
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using MyApp.Entities;
@@ -1174,6 +1176,7 @@ namespace MyApp.Entities.Generated
 """;
 
         var expectedInterface = """
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using MyApp.Entities;
@@ -1338,6 +1341,7 @@ namespace MyApp.Entities.Generated
 """;
 
         var expectedInterface = """
+#nullable enable annotations
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using MyApp.Entities;

@@ -87,7 +87,7 @@ internal static class CodeGenerator
             sources.Add(($"{readonlyDbContextName}.{i + 1}.g.cs", partCode.NormalizeWhitespace(eol: Environment.NewLine).ToFullString()));
         }
 
-        var readOnlyInterfaceCode = GenerateReadOnlyDbContextInterface(readonlyDbContextName, dbContext, commonNamespace, queryableSets);
+        var readOnlyInterfaceCode = GenerateReadOnlyDbContextInterface(readonlyDbContextName, dbContext, info.Compilation, commonNamespace, queryableSets);
         sources.Add(($"I{readonlyDbContextName}.g.cs", readOnlyInterfaceCode));
 
         return sources;
@@ -181,15 +181,31 @@ internal static class CodeGenerator
         // Different declaration paths can still flatten to the same suffix (type C in namespace A.B and
         // nested type B.C in namespace A, or Item and Item<T>). Number the remaining collisions in a
         // stable order so that every generated type, and its source file, has a distinct name.
-        foreach (var collision in result.GroupBy(pair => pair.Value, StringComparer.Ordinal).Where(group => group.Count() > 1).ToList())
+        // A number is only used when no other type already has (or was given) that name: with A.B.C, A_B.C
+        // and A_B_2.C, the second ReadOnlyC_A_B becomes ReadOnlyC_A_B_3, because ReadOnlyC_A_B_2 is taken.
+        var takenNames = new HashSet<string>(result.Values, StringComparer.Ordinal);
+        var collisions = result
+            .GroupBy(pair => pair.Value, StringComparer.Ordinal)
+            .Where(group => group.Count() > 1)
+            .OrderBy(group => group.Key, StringComparer.Ordinal)
+            .ToList();
+        foreach (var collision in collisions)
         {
             var ordered = collision
                 .OrderBy(pair => pair.Key.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), StringComparer.Ordinal)
                 .ThenBy(pair => (pair.Key as INamedTypeSymbol)?.Arity ?? 0)
                 .ToList();
+            var number = 2;
             for (var i = 1; i < ordered.Count; i++)
             {
-                result[ordered[i].Key] = $"{collision.Key}_{i + 1}";
+                while (takenNames.Contains($"{collision.Key}_{number}"))
+                {
+                    number++;
+                }
+
+                var name = $"{collision.Key}_{number}";
+                takenNames.Add(name);
+                result[ordered[i].Key] = name;
             }
         }
 
@@ -338,6 +354,58 @@ internal static class CodeGenerator
         }
     }
 
+    /// <summary>
+    /// Whether a collection property can be re-typed as <c>IReadOnlyCollection&lt;T&gt;</c>: every value it produces
+    /// (initializer, getter results) must be a read-only collection, and it must not have a setter body that stores
+    /// <c>value</c> somewhere typed after the original collection type. Auto-properties without an initializer qualify.
+    /// </summary>
+    private static bool CanExposeAsReadOnlyCollection(PropertyDeclarationSyntax property, SemanticModel semanticModel)
+    {
+        var accessors = property.AccessorList?.Accessors ?? default;
+        if (accessors.Any(accessor => !accessor.IsKind(SyntaxKind.GetAccessorDeclaration) && (accessor.Body != null || accessor.ExpressionBody != null)))
+        {
+            return false;
+        }
+
+        var values = new List<ExpressionSyntax>();
+        if (property.Initializer != null)
+        {
+            values.Add(property.Initializer.Value);
+        }
+
+        if (property.ExpressionBody != null)
+        {
+            values.Add(property.ExpressionBody.Expression);
+        }
+
+        var getter = accessors.FirstOrDefault(accessor => accessor.IsKind(SyntaxKind.GetAccessorDeclaration));
+        if (getter?.ExpressionBody != null)
+        {
+            values.Add(getter.ExpressionBody.Expression);
+        }
+
+        if (getter?.Body != null)
+        {
+            // Returns of the getter itself, not of lambdas or local functions inside it.
+            values.AddRange(getter.Body
+                .DescendantNodes(node => node is not (AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax))
+                .OfType<ReturnStatementSyntax>()
+                .Where(returnStatement => returnStatement.Expression != null)
+                .Select(returnStatement => returnStatement.Expression));
+        }
+
+        return values.All(value => IsReadOnlyCollection(semanticModel.GetTypeInfo(value).Type));
+    }
+
+    private static bool IsReadOnlyCollection(ITypeSymbol type)
+    {
+        return type is IArrayTypeSymbol
+               || type is INamedTypeSymbol namedType
+               && (namedType.OriginalDefinition.SpecialType == SpecialType.System_Collections_Generic_IReadOnlyCollection_T
+                   || namedType.AllInterfaces.Any(interfaceType =>
+                       interfaceType.OriginalDefinition.SpecialType == SpecialType.System_Collections_Generic_IReadOnlyCollection_T));
+    }
+
     private static string EntityItem(ITypeSymbol type) => $"entity '{type?.ToDisplayString()}'";
 
     private static Location GetIdentifierLocation(TypeDeclarationSyntax declaration) =>
@@ -412,7 +480,13 @@ internal static class CodeGenerator
                             prop = prop.WithInitializer(prop.Initializer.WithValue(explicitCreation));
                         }
 
-                        prop = prop.WithType(newTypeSyntax);
+                        // A collection is exposed as IReadOnlyCollection<ReadOnlyX> only when every value the property
+                        // produces converts to it. `ISet<Line> Lines => _set` would otherwise not compile (CS0266);
+                        // such properties keep their original collection type with the element type rewritten.
+                        if (!isCollection || CanExposeAsReadOnlyCollection((PropertyDeclarationSyntax)member, sm))
+                        {
+                            prop = prop.WithType(newTypeSyntax);
+                        }
                     }
 
                     // Handle scalar properties and make them init-only
@@ -523,9 +597,7 @@ internal static class CodeGenerator
         string[] requiredUsings = ["System", "System.Collections.Generic"];
         var combinedUsings = CombineUsings(entitySyntax, requiredUsings);
 
-        var namespaceDeclaration = SyntaxFactory.NamespaceDeclaration(SyntaxFactory.ParseName(commonNamespace))
-            .WithUsings(GetNamespaceScopedUsings(entitySyntax, sm))
-            .AddMembers(newEntitySyntax);
+        var namespaceDeclaration = CreateGeneratedNamespace(commonNamespace, GetNamespaceScopedUsingLevels(entitySyntax, sm), newEntitySyntax);
 
         var compilationUnit = SyntaxFactory.CompilationUnit()
             .AddUsings(combinedUsings.ToArray())
@@ -1008,10 +1080,8 @@ internal static class CodeGenerator
         string[] requiredUsings = ["Microsoft.EntityFrameworkCore", "System.Threading", "System.Threading.Tasks", "System", "System.Linq"];
         var combinedUsings = CombineUsings(dbContextSyntax, requiredUsings).ToArray();
 
-        var namespaceDeclaration = SyntaxFactory.NamespaceDeclaration(SyntaxFactory.ParseName(commonNamespace))
-            .WithUsings(GetNamespaceScopedUsings(dbContextSyntax, sm))
+        var namespaceDeclaration = CreateGeneratedNamespace(commonNamespace, GetNamespaceScopedUsingLevels(dbContextSyntax, sm), newDbContextSyntax)
             .WithTrailingTrivia(SyntaxFactory.CarriageReturnLineFeed)
-            .AddMembers(newDbContextSyntax)
             .NormalizeWhitespace();
 
         var compilationUnit = SyntaxFactory.CompilationUnit()
@@ -1037,9 +1107,7 @@ internal static class CodeGenerator
             .WithIdentifier(SyntaxFactory.Identifier(GetReadonlyTypeName(dbContext.TypeSymbol, types)))
             .WithMembers(SyntaxFactory.List(GetCopiedContextMembers(dbContext, rewritten)));
 
-        var namespaceDeclaration = SyntaxFactory.NamespaceDeclaration(SyntaxFactory.ParseName(commonNamespace))
-            .WithUsings(GetNamespaceScopedUsings(declaration, semanticModel))
-            .AddMembers(part);
+        var namespaceDeclaration = CreateGeneratedNamespace(commonNamespace, GetNamespaceScopedUsingLevels(declaration, semanticModel), part);
 
         var compilationUnit = SyntaxFactory.CompilationUnit()
             .AddUsings(CombineUsings(declaration, ["Microsoft.EntityFrameworkCore"]).ToArray())
@@ -1049,35 +1117,75 @@ internal static class CodeGenerator
     }
 
     /// <summary>
-    /// Using directives declared inside the namespaces that enclose <paramref name="declaration"/>.
-    /// They are placed inside the generated namespace so that alias shadowing keeps working, and their
-    /// targets are fully qualified because the generated code lives in a different namespace, where a
-    /// relative target could resolve differently. When nested namespaces declare the same alias or import,
-    /// the innermost one wins, as it does in the original code.
+    /// Using directives declared inside the namespaces that enclose <paramref name="declaration"/>, one list per
+    /// namespace block that has any, from the outermost to the innermost. Targets are fully qualified because the
+    /// generated code lives in a different namespace, where a relative target could resolve differently.
     /// </summary>
-    private static SyntaxList<UsingDirectiveSyntax> GetNamespaceScopedUsings(SyntaxNode declaration, SemanticModel semanticModel)
+    private static IReadOnlyList<IReadOnlyList<UsingDirectiveSyntax>> GetNamespaceScopedUsingLevels(SyntaxNode declaration, SemanticModel semanticModel)
     {
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        var result = new List<UsingDirectiveSyntax>();
+        return declaration.Ancestors().OfType<BaseNamespaceDeclarationSyntax>()
+            .Reverse()
+            .Where(namespaceDeclaration => namespaceDeclaration.Usings.Count > 0)
+            .Select(namespaceDeclaration => (IReadOnlyList<UsingDirectiveSyntax>)namespaceDeclaration.Usings
+                .Select(directive => WithoutNullableDirectives(QualifyUsingDirective(directive, semanticModel)))
+                .ToList())
+            .ToList();
+    }
 
-        // Ancestors are enumerated from the innermost namespace outwards.
-        foreach (var namespaceDeclaration in declaration.Ancestors().OfType<BaseNamespaceDeclarationSyntax>())
+    /// <summary>
+    /// The generated namespace containing <paramref name="members"/>, with the original namespace-scoped usings.
+    /// Usings of inner namespace blocks take precedence over those of outer blocks (an inner import or alias wins
+    /// over an outer one with the same name instead of making it ambiguous), so each level keeps its own block:
+    /// <c>namespace Shop { using Outer; namespace Generated { using Inner; ... } }</c>. Nested blocks declare the
+    /// same namespace as <c>namespace Shop.Generated</c>. With a single level the output is a single block.
+    /// When the generated namespace has fewer segments than there are levels, the outermost levels share the
+    /// first block, where an inner alias or import still replaces an outer one with the same alias or target.
+    /// </summary>
+    private static NamespaceDeclarationSyntax CreateGeneratedNamespace(string commonNamespace,
+        IReadOnlyList<IReadOnlyList<UsingDirectiveSyntax>> usingLevels, MemberDeclarationSyntax member)
+    {
+        var segments = commonNamespace.Split('.');
+        var levels = usingLevels.ToList();
+        while (levels.Count > segments.Length)
         {
-            foreach (var directive in namespaceDeclaration.Usings)
-            {
-                var qualified = WithoutNullableDirectives(QualifyUsingDirective(directive, semanticModel));
-                var key = qualified.Alias != null
-                    ? "alias " + qualified.Alias.Name.Identifier.ValueText
-                    : (qualified.StaticKeyword.IsKind(SyntaxKind.StaticKeyword) ? "static " : "") + qualified.Name;
-                if (seen.Add(key))
-                {
-                    result.Add(qualified);
-                }
-            }
+            levels[1] = MergeUsingLevels(levels[0], levels[1]);
+            levels.RemoveAt(0);
         }
 
-        result.Reverse();
-        return SyntaxFactory.List(result);
+        if (levels.Count <= 1)
+        {
+            return SyntaxFactory.NamespaceDeclaration(SyntaxFactory.ParseName(commonNamespace))
+                .WithUsings(SyntaxFactory.List(levels.FirstOrDefault() ?? []))
+                .AddMembers(member);
+        }
+
+        // The first block takes the leading segments, every other block one segment: A.B.C with two levels
+        // gives `namespace A.B { <outer> namespace C { <inner> } }`.
+        var blockNames = new List<string> { string.Join(".", segments.Take(segments.Length - levels.Count + 1)) };
+        blockNames.AddRange(segments.Skip(segments.Length - levels.Count + 1));
+
+        NamespaceDeclarationSyntax block = null;
+        for (var i = levels.Count - 1; i >= 0; i--)
+        {
+            var namespaceDeclaration = SyntaxFactory.NamespaceDeclaration(SyntaxFactory.ParseName(blockNames[i]))
+                .WithUsings(SyntaxFactory.List(levels[i]));
+            block = namespaceDeclaration.AddMembers(block == null ? member : block);
+        }
+
+        return block;
+    }
+
+    private static IReadOnlyList<UsingDirectiveSyntax> MergeUsingLevels(IReadOnlyList<UsingDirectiveSyntax> outer, IReadOnlyList<UsingDirectiveSyntax> inner)
+    {
+        var innerKeys = new HashSet<string>(inner.Select(GetUsingKey), StringComparer.Ordinal);
+        return outer.Where(directive => !innerKeys.Contains(GetUsingKey(directive))).Concat(inner).ToList();
+    }
+
+    private static string GetUsingKey(UsingDirectiveSyntax directive)
+    {
+        return directive.Alias != null
+            ? "alias " + directive.Alias.Name.Identifier.ValueText
+            : (directive.StaticKeyword.IsKind(SyntaxKind.StaticKeyword) ? "static " : "") + directive.Name;
     }
 
     /// <summary>
@@ -1193,7 +1301,7 @@ internal static class CodeGenerator
     }
 
     private static string GenerateReadOnlyDbContextInterface(string readonlyDbContextName,
-        DbContextInfo dbContext, string commonNamespace, IReadOnlyList<QueryableSet> queryableSets)
+        DbContextInfo dbContext, Compilation compilation, string commonNamespace, IReadOnlyList<QueryableSet> queryableSets)
     {
         var interfaceName = $"I{readonlyDbContextName}";
 
@@ -1227,9 +1335,13 @@ internal static class CodeGenerator
 
         var combinedUsings = CombineUsings(dbContext.SyntaxNode, ["Microsoft.EntityFrameworkCore", "Microsoft.EntityFrameworkCore.Infrastructure", "System", "System.Linq"]);
 
-        var compilationUnit = SyntaxFactory.CompilationUnit()
-            .AddUsings(combinedUsings.ToArray())
-            .AddMembers(namespaceDeclaration);
+        // The copied usings may contain annotated aliases (`using Names = List<string?>;`).
+        var compilationUnit = WithNullableContext(
+            SyntaxFactory.CompilationUnit()
+                .AddUsings(combinedUsings.ToArray())
+                .AddMembers(namespaceDeclaration),
+            dbContext.SyntaxNode,
+            compilation.GetSemanticModel(dbContext.SyntaxNode.SyntaxTree));
 
         // Convert the syntax tree to a string
         return compilationUnit.NormalizeWhitespace(eol: Environment.NewLine).ToFullString();
@@ -1250,10 +1362,8 @@ internal static class CodeGenerator
 
         var combinedUsings = CombineUsings(configSyntax, ["System.Collections.Generic"]);
 
-        var namespaceDeclaration = SyntaxFactory.NamespaceDeclaration(SyntaxFactory.ParseName(commonNamespace))
-            .WithUsings(GetNamespaceScopedUsings(configSyntax, sm))
+        var namespaceDeclaration = CreateGeneratedNamespace(commonNamespace, GetNamespaceScopedUsingLevels(configSyntax, sm), newConfigSyntax)
             .WithTrailingTrivia(SyntaxFactory.CarriageReturnLineFeed)
-            .AddMembers(newConfigSyntax)
             .NormalizeWhitespace();
 
         var compilationUnit = SyntaxFactory.CompilationUnit()

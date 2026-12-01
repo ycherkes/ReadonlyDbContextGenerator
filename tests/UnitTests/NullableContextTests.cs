@@ -67,6 +67,36 @@ public class NullableContextTests
         Assert.Equal(NullableAnnotation.None, Property(widget, "Name").NullableAnnotation);
     }
 
+    [Fact]
+    public void GeneratedFilesDoNotWarnAboutAnnotatedAliases()
+    {
+        // The context's usings are copied into the generated context and interface files, including
+        // annotated aliases; without an annotation context they produce CS8669.
+        var source = """
+            #nullable enable
+            using Names = System.Collections.Generic.List<string?>;
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Sample
+            {
+                public class Widget
+                {
+                    public int Id { get; set; }
+                }
+
+                public class ApplicationContext : DbContext
+                {
+                    public DbSet<Widget> Widgets { get; set; } = null!;
+                    public Names Extra { get; } = new();
+                }
+            }
+            """;
+
+        GeneratorHarness.RunAndAssertCompiles([source], out var output);
+
+        Assert.Empty(output.GetDiagnostics().Where(d => d.Id == "CS8669").Select(d => d.ToString()));
+    }
+
     private static IPropertySymbol Property(INamedTypeSymbol type, string name) =>
         type.GetMembers(name).OfType<IPropertySymbol>().Single();
 }

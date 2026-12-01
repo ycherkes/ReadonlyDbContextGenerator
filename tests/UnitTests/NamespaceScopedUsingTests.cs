@@ -109,6 +109,47 @@ public class NamespaceScopedUsingTests
     }
 
     [Fact]
+    public void InnerNamespaceImportsTakePrecedenceOverOuterOnes()
+    {
+        var libraries = """
+            namespace OuterLib { public struct Token { public int Value; } }
+            namespace InnerLib { public struct Token { public long Value; } }
+            """;
+        var source = """
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Sample
+            {
+                using OuterLib;
+
+                namespace Domain
+                {
+                    using InnerLib;
+
+                    public class Product
+                    {
+                        public int Id { get; set; }
+                        public Token Token { get; set; }
+                    }
+                }
+
+                namespace Data
+                {
+                    public class ApplicationContext : DbContext
+                    {
+                        public DbSet<Sample.Domain.Product> Products { get; set; } = null!;
+                    }
+                }
+            }
+            """;
+
+        GeneratorHarness.RunAndAssertCompiles([libraries, source], out var output);
+
+        var token = output.GetTypeByMetadataName("Sample.Generated.ReadOnlyProduct")!.GetMembers("Token").OfType<IPropertySymbol>().Single();
+        Assert.Equal("InnerLib.Token", token.Type.ToDisplayString());
+    }
+
+    [Fact]
     public void ResolvesNestedNamespaceBlocksWithInnermostAliasWinning()
     {
         var source = """
