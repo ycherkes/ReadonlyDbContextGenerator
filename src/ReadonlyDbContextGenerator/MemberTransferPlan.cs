@@ -1,6 +1,6 @@
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Operations;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -13,16 +13,27 @@ namespace ReadonlyDbContextGenerator;
 /// something that stays in a readonly type needs it: property accessors and initializers, field initializers,
 /// operators, overrides of <c>Equals</c>, <c>GetHashCode</c> and <c>ToString</c>, and code of the readonly contexts
 /// and configurations (for example <c>OrderStatus.FromValue</c> inside <c>HasConversion</c>). Calls are followed
-/// across all generated types, including overrides and interface implementations.
+/// across all generated types, including method groups, operators, conversions, overrides and interface
+/// implementations, and both parts of partial methods.
 /// </para>
 /// <para>
-/// A method that assigns a property cannot be copied: properties with setters become <c>init</c>-only. Members
-/// that depend on such a method are "blocked" and get special treatment by the generator (see <see cref="Blocked"/>).
+/// A method that assigns a property cannot be copied: properties with setters become <c>init</c>-only. Such a
+/// method is blocked, and so is everything that calls it or is bound to it by dispatch (its overrides, the
+/// declarations it overrides, interface members and implementations), and the other operator of a required
+/// pair. Starting points that depend on a blocked method are listed in <see cref="Blocked"/> (RDCTX003).
 /// Constructor bodies are not starting points: domain logic in constructors is pruned instead.
 /// </para>
 /// </summary>
 internal sealed class MemberTransferPlan
 {
+    private static readonly (string, string)[] OperatorPairs =
+    [
+        ("op_Equality", "op_Inequality"),
+        ("op_LessThan", "op_GreaterThan"),
+        ("op_LessThanOrEqual", "op_GreaterThanOrEqual"),
+        ("op_True", "op_False")
+    ];
+
     private readonly HashSet<ITypeSymbol> _types;
     private readonly HashSet<IMethodSymbol> _transferred;
 
@@ -42,7 +53,7 @@ internal sealed class MemberTransferPlan
 
     /// <summary>
     /// Whether <paramref name="method"/> belongs to a generated type but is not copied, so code that calls it
-    /// cannot be copied either.
+    /// cannot be copied either. Members the compiler declares (record equality, ...) are declared again.
     /// </summary>
     public bool IsRemoved(IMethodSymbol method)
     {
@@ -52,14 +63,16 @@ internal sealed class MemberTransferPlan
         }
 
         var normalized = Normalize(method);
-        return normalized.MethodKind == MethodKind.Ordinary
+        return IsTransferableKind(normalized)
+               && !normalized.IsImplicitlyDeclared
                && normalized.ContainingType != null
                && _types.Contains(normalized.ContainingType.OriginalDefinition)
                && !_transferred.Contains(normalized);
     }
 
-    public BlockedMember FindBlocked(ISymbol member) =>
-        Blocked.FirstOrDefault(blocked => SymbolEqualityComparer.Default.Equals(blocked.Member, member.OriginalDefinition));
+    /// <summary>Whether <paramref name="node"/> calls, references or converts through a method that is not copied.</summary>
+    public bool ReferencesRemovedMethod(SyntaxNode node, SemanticModel semanticModel) =>
+        node != null && ReferencedMethods(node, semanticModel).Any(IsRemoved);
 
     internal sealed class BlockedMember(ISymbol member, IMethodSymbol blockingMethod, Location location)
     {
@@ -76,7 +89,7 @@ internal sealed class MemberTransferPlan
         var roots = new List<(ISymbol Member, SyntaxNode Syntax)>();
         foreach (var type in types.OfType<INamedTypeSymbol>())
         {
-            foreach (var member in type.GetMembers())
+            foreach (var member in type.GetMembers().Where(member => !member.IsImplicitlyDeclared))
             {
                 switch (member)
                 {
@@ -86,8 +99,8 @@ internal sealed class MemberTransferPlan
                     case IFieldSymbol field:
                         roots.AddRange(field.DeclaringSyntaxReferences.Select(reference => ((ISymbol)field, reference.GetSyntax())));
                         break;
-                    case IMethodSymbol method when IsRootMethod(method) && !method.IsImplicitlyDeclared:
-                        roots.AddRange(method.DeclaringSyntaxReferences.Select(reference => ((ISymbol)method, reference.GetSyntax())));
+                    case IMethodSymbol method when IsRootMethod(method):
+                        roots.AddRange(analysis.Syntaxes(method).Select(syntax => ((ISymbol)Normalize(method), syntax)));
                         break;
                 }
             }
@@ -105,7 +118,7 @@ internal sealed class MemberTransferPlan
                 Enqueue(rootMethod);
             }
 
-            foreach (var method in analysis.ReferencedMethods(syntax))
+            foreach (var method in analysis.ReferencedGeneratedMethods(syntax))
             {
                 Enqueue(method);
             }
@@ -119,34 +132,39 @@ internal sealed class MemberTransferPlan
                 Enqueue(related);
             }
 
-            foreach (var syntax in method.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax()))
+            foreach (var syntax in analysis.Syntaxes(method))
             {
-                foreach (var referenced in analysis.ReferencedMethods(syntax))
+                foreach (var referenced in analysis.ReferencedGeneratedMethods(syntax))
                 {
                     Enqueue(referenced);
                 }
             }
         }
 
-        // Methods that assign properties, and everything that depends on them, cannot be copied.
-        var blockedMethods = new Dictionary<IMethodSymbol, IMethodSymbol>(SymbolEqualityComparer.Default);
-        foreach (var method in candidates.Where(method => method.MethodKind == MethodKind.Ordinary && analysis.AssignsProperties(method)))
+        // Methods that assign properties are blocked, and so is everything that depends on them: callers,
+        // methods bound to them by dispatch (copying only part of an override chain or interface contract does
+        // not compile) and the other operator of a pair the language requires.
+        var blockedBy = new Dictionary<IMethodSymbol, IMethodSymbol>(SymbolEqualityComparer.Default);
+        foreach (var method in candidates.Where(analysis.AssignsProperties))
         {
-            blockedMethods[method] = method;
+            blockedBy[method] = method;
         }
 
         bool changed;
         do
         {
             changed = false;
-            foreach (var method in candidates.Where(method => !blockedMethods.ContainsKey(method)))
+            foreach (var method in candidates.Where(method => !blockedBy.ContainsKey(method)).ToList())
             {
-                var blocking = method.DeclaringSyntaxReferences
-                    .SelectMany(reference => analysis.ReferencedMethods(reference.GetSyntax()))
-                    .FirstOrDefault(blockedMethods.ContainsKey);
+                var blocking = analysis.Syntaxes(method)
+                    .SelectMany(analysis.ReferencedGeneratedMethods)
+                    .Concat(analysis.RelatedMethods(method))
+                    .Concat(PairedOperators(method))
+                    .Select(Normalize)
+                    .FirstOrDefault(blockedBy.ContainsKey);
                 if (blocking != null)
                 {
-                    blockedMethods[method] = blockedMethods[blocking];
+                    blockedBy[method] = blockedBy[blocking];
                     changed = true;
                 }
             }
@@ -156,22 +174,22 @@ internal sealed class MemberTransferPlan
         var blocked = new List<BlockedMember>();
         foreach (var (member, syntax) in roots)
         {
-            var blocking = (member is IMethodSymbol method && blockedMethods.TryGetValue(method, out var own) ? own : null)
-                           ?? analysis.ReferencedMethods(syntax).Where(blockedMethods.ContainsKey).Select(m => blockedMethods[m]).FirstOrDefault();
-            if (blocking != null && blocked.All(existing => !SymbolEqualityComparer.Default.Equals(existing.Member, member) || member == null))
+            var blocking = (member is IMethodSymbol method && blockedBy.TryGetValue(method, out var own) ? own : null)
+                           ?? analysis.ReferencedGeneratedMethods(syntax).Where(blockedBy.ContainsKey).Select(m => blockedBy[m]).FirstOrDefault();
+            if (blocking != null && (member == null || blocked.All(existing => !SymbolEqualityComparer.Default.Equals(existing.Member, member.OriginalDefinition))))
             {
                 blocked.Add(new BlockedMember(member?.OriginalDefinition, blocking, GetLocation(member, syntax)));
             }
         }
 
-        var transferred = new HashSet<IMethodSymbol>(candidates.Where(method => !blockedMethods.ContainsKey(method)), SymbolEqualityComparer.Default);
+        var transferred = new HashSet<IMethodSymbol>(candidates.Where(method => !blockedBy.ContainsKey(method)), SymbolEqualityComparer.Default);
         return new MemberTransferPlan(types, transferred, blocked);
 
         void Enqueue(IMethodSymbol method)
         {
-            // Members the compiler declares (record Equals, ToString, ...) are declared again for the readonly type.
             var normalized = Normalize(method);
-            if (!normalized.IsImplicitlyDeclared
+            if (IsTransferableKind(normalized)
+                && !normalized.IsImplicitlyDeclared
                 && normalized.ContainingType != null
                 && types.Contains(normalized.ContainingType.OriginalDefinition)
                 && candidates.Add(normalized))
@@ -179,6 +197,119 @@ internal sealed class MemberTransferPlan
                 pending.Enqueue(normalized);
             }
         }
+
+        IEnumerable<IMethodSymbol> PairedOperators(IMethodSymbol method)
+        {
+            foreach (var (first, second) in OperatorPairs)
+            {
+                var partnerName = method.Name == first ? second : method.Name == second ? first : null;
+                if (partnerName == null)
+                {
+                    continue;
+                }
+
+                foreach (var partner in method.ContainingType.GetMembers(partnerName).OfType<IMethodSymbol>()
+                             .Where(partner => partner.Parameters.Select(p => p.Type)
+                                 .SequenceEqual(method.Parameters.Select(p => p.Type), SymbolEqualityComparer.Default)))
+                {
+                    yield return partner;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// All methods that <paramref name="node"/> calls or refers to: invocations, method groups, operators,
+    /// conversions (implicit too), increments and compound assignments, including inside lambdas.
+    /// </summary>
+    public static IEnumerable<IMethodSymbol> ReferencedMethods(SyntaxNode node, SemanticModel semanticModel)
+    {
+        foreach (var operation in Operations(node, semanticModel))
+        {
+            foreach (var descendant in operation.DescendantsAndSelf())
+            {
+                var method = descendant switch
+                {
+                    IInvocationOperation invocation => invocation.TargetMethod,
+                    IMethodReferenceOperation reference => reference.Method,
+                    IBinaryOperation binary => binary.OperatorMethod,
+                    IUnaryOperation unary => unary.OperatorMethod,
+                    IConversionOperation conversion => conversion.OperatorMethod,
+                    IIncrementOrDecrementOperation increment => increment.OperatorMethod,
+                    ICompoundAssignmentOperation compound => compound.OperatorMethod,
+                    _ => null
+                };
+
+                if (method != null)
+                {
+                    yield return Normalize(method);
+                }
+            }
+        }
+    }
+
+    /// <summary>The operations of the executable code in <paramref name="node"/>: bodies, initializers, statements.</summary>
+    public static IEnumerable<IOperation> Operations(SyntaxNode node, SemanticModel semanticModel)
+    {
+        foreach (var region in ExecutableRegions(node))
+        {
+            var operation = semanticModel.GetOperation(region) ?? region switch
+            {
+                ArrowExpressionClauseSyntax arrow => semanticModel.GetOperation(arrow.Expression),
+                EqualsValueClauseSyntax equalsValue => semanticModel.GetOperation(equalsValue.Value),
+                _ => null
+            };
+
+            if (operation != null)
+            {
+                yield return operation;
+            }
+        }
+    }
+
+    private static IEnumerable<SyntaxNode> ExecutableRegions(SyntaxNode node)
+    {
+        if (node is StatementSyntax or ArrowExpressionClauseSyntax or EqualsValueClauseSyntax or ConstructorInitializerSyntax
+            or ExpressionSyntax and not TypeSyntax)
+        {
+            yield return node;
+            yield break;
+        }
+
+        foreach (var child in node.ChildNodes())
+        {
+            foreach (var region in ExecutableRegions(child))
+            {
+                yield return region;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The members an assignment-like operation writes: simple, compound and null-coalescing assignments,
+    /// increments and (nested) deconstructions. Member assignments of object and <c>with</c> initializers are
+    /// not included: they are allowed on <c>init</c> accessors.
+    /// </summary>
+    public static IEnumerable<IOperation> AssignmentTargets(IOperation operation)
+    {
+        switch (operation)
+        {
+            case ISimpleAssignmentOperation simple when simple.Parent is not IObjectOrCollectionInitializerOperation:
+                return [simple.Target];
+            case ICompoundAssignmentOperation compound:
+                return [compound.Target];
+            case ICoalesceAssignmentOperation coalesce:
+                return [coalesce.Target];
+            case IIncrementOrDecrementOperation increment:
+                return [increment.Target];
+            case IDeconstructionAssignmentOperation deconstruction:
+                return Flatten(deconstruction.Target);
+            default:
+                return [];
+        }
+
+        static IEnumerable<IOperation> Flatten(IOperation target) =>
+            target is ITupleOperation tuple ? tuple.Elements.SelectMany(Flatten) : [target];
     }
 
     private static Location GetLocation(ISymbol member, SyntaxNode syntax) =>
@@ -187,6 +318,7 @@ internal sealed class MemberTransferPlan
             PropertyDeclarationSyntax property => property.Identifier.GetLocation(),
             MethodDeclarationSyntax method => method.Identifier.GetLocation(),
             OperatorDeclarationSyntax @operator => @operator.OperatorToken.GetLocation(),
+            ConversionOperatorDeclarationSyntax conversion => conversion.Type.GetLocation(),
             _ => member?.Locations.FirstOrDefault() ?? syntax.GetLocation()
         };
 
@@ -194,7 +326,16 @@ internal sealed class MemberTransferPlan
         method.MethodKind is MethodKind.UserDefinedOperator or MethodKind.Conversion
         || method.IsOverride && method.Name is "Equals" or "GetHashCode" or "ToString";
 
-    private static IMethodSymbol Normalize(IMethodSymbol method) => (method.ReducedFrom ?? method).OriginalDefinition;
+    private static bool IsTransferableKind(IMethodSymbol method) =>
+        method.MethodKind is MethodKind.Ordinary or MethodKind.ExplicitInterfaceImplementation
+            or MethodKind.UserDefinedOperator or MethodKind.Conversion;
+
+    /// <summary>One symbol per method: extension calls, constructed generics and both parts of a partial method.</summary>
+    private static IMethodSymbol Normalize(IMethodSymbol method)
+    {
+        method = (method.ReducedFrom ?? method).OriginalDefinition;
+        return (method.PartialDefinitionPart ?? method).OriginalDefinition;
+    }
 
     private sealed class Analysis(HashSet<ITypeSymbol> types, Compilation compilation)
     {
@@ -211,58 +352,66 @@ internal sealed class MemberTransferPlan
             return model;
         }
 
-        /// <summary>Methods of generated types that <paramref name="syntax"/> calls or refers to.</summary>
-        public IEnumerable<IMethodSymbol> ReferencedMethods(SyntaxNode syntax)
+        /// <summary>The declarations of a method, including the implementation part of a partial method.</summary>
+        public IEnumerable<SyntaxNode> Syntaxes(IMethodSymbol method)
         {
-            var model = Model(syntax.SyntaxTree);
-            foreach (var node in syntax.DescendantNodesAndSelf())
-            {
-                ISymbol symbol = node switch
-                {
-                    SimpleNameSyntax name => model.GetSymbolInfo(name).Symbol,
-                    BinaryExpressionSyntax or PrefixUnaryExpressionSyntax or PostfixUnaryExpressionSyntax or CastExpressionSyntax
-                        => model.GetSymbolInfo(node).Symbol,
-                    _ => null
-                };
-
-                if (symbol is IMethodSymbol method)
-                {
-                    var normalized = Normalize(method);
-                    if (normalized.ContainingType != null && types.Contains(normalized.ContainingType.OriginalDefinition))
-                    {
-                        yield return normalized;
-                    }
-                }
-            }
+            var parts = method.PartialImplementationPart is { } implementation ? new[] { method, implementation } : new[] { method };
+            return parts.SelectMany(part => part.DeclaringSyntaxReferences).Select(reference => reference.GetSyntax()).Distinct();
         }
 
+        public IEnumerable<IMethodSymbol> ReferencedGeneratedMethods(SyntaxNode syntax) =>
+            ReferencedMethods(syntax, Model(syntax.SyntaxTree))
+                .Where(method => IsTransferableKind(method)
+                                 && method.ContainingType != null
+                                 && types.Contains(method.ContainingType.OriginalDefinition));
+
         /// <summary>
-        /// Methods that must be copied together with <paramref name="method"/>: the declarations it overrides
-        /// (an override needs its base), its overrides (a virtual call may reach any of them) and, for an
-        /// interface method, its implementations.
+        /// Methods bound to <paramref name="method"/> by dispatch: the declarations it overrides, its overrides,
+        /// the interface members it implements and, for an interface member, its implementations. Each needs the
+        /// others to compile, and a call to one may run another.
         /// </summary>
         public IEnumerable<IMethodSymbol> RelatedMethods(IMethodSymbol method)
         {
             for (var overridden = method.OverriddenMethod; overridden != null; overridden = overridden.OverriddenMethod)
             {
-                yield return overridden;
+                yield return Normalize(overridden);
             }
 
-            var isInterfaceMethod = method.ContainingType?.TypeKind == TypeKind.Interface;
+            foreach (var implemented in method.ExplicitInterfaceImplementations)
+            {
+                yield return Normalize(implemented);
+            }
+
+            var containingType = method.ContainingType;
+            if (containingType != null && containingType.TypeKind != TypeKind.Interface)
+            {
+                foreach (var interfaceMember in containingType.AllInterfaces.SelectMany(i => i.GetMembers(method.Name)).OfType<IMethodSymbol>())
+                {
+                    if (containingType.FindImplementationForInterfaceMember(interfaceMember) is IMethodSymbol implementation
+                        && SymbolEqualityComparer.Default.Equals(Normalize(implementation), method))
+                    {
+                        yield return Normalize(interfaceMember);
+                    }
+                }
+            }
+
+            var isInterfaceMethod = containingType?.TypeKind == TypeKind.Interface;
             if (!method.IsVirtual && !method.IsAbstract && !method.IsOverride && !isInterfaceMethod)
             {
                 yield break;
             }
 
-            foreach (var type in types.OfType<INamedTypeSymbol>())
+            foreach (var type in types.OfType<INamedTypeSymbol>().Where(type => type.TypeKind != TypeKind.Interface))
             {
                 if (isInterfaceMethod)
                 {
-                    if (type.TypeKind != TypeKind.Interface
-                        && type.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, method.ContainingType.OriginalDefinition))
-                        && type.FindImplementationForInterfaceMember(FindConstructed(type, method)) is IMethodSymbol implementation)
+                    var constructedInterface = type.AllInterfaces.FirstOrDefault(i =>
+                        SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, containingType.OriginalDefinition));
+                    var constructedMember = constructedInterface?.GetMembers(method.Name)
+                        .FirstOrDefault(m => SymbolEqualityComparer.Default.Equals(m.OriginalDefinition, method));
+                    if (constructedMember != null && type.FindImplementationForInterfaceMember(constructedMember) is IMethodSymbol implementation)
                     {
-                        yield return implementation;
+                        yield return Normalize(implementation);
                     }
 
                     continue;
@@ -272,9 +421,9 @@ internal sealed class MemberTransferPlan
                 {
                     for (var overridden = candidate.OverriddenMethod; overridden != null; overridden = overridden.OverriddenMethod)
                     {
-                        if (SymbolEqualityComparer.Default.Equals(overridden.OriginalDefinition, method))
+                        if (SymbolEqualityComparer.Default.Equals(Normalize(overridden), method))
                         {
-                            yield return candidate;
+                            yield return Normalize(candidate);
                             break;
                         }
                     }
@@ -282,40 +431,19 @@ internal sealed class MemberTransferPlan
             }
         }
 
-        private static ISymbol FindConstructed(INamedTypeSymbol type, IMethodSymbol interfaceMethod)
-        {
-            var constructedInterface = type.AllInterfaces.First(i =>
-                SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, interfaceMethod.ContainingType.OriginalDefinition));
-            return constructedInterface.GetMembers(interfaceMethod.Name)
-                .FirstOrDefault(m => SymbolEqualityComparer.Default.Equals(m.OriginalDefinition, interfaceMethod)) ?? interfaceMethod;
-        }
-
         /// <summary>
-        /// Whether the method assigns (or increments) a property of a generated type that has a setter: setters
-        /// become <c>init</c> accessors, which a method cannot call. Object and <c>with</c> initializers are fine.
+        /// Whether the method writes a property of a generated type that has a setter: setters become <c>init</c>
+        /// accessors, which a method cannot call. Object and <c>with</c> initializers are fine.
         /// </summary>
         public bool AssignsProperties(IMethodSymbol method)
         {
-            foreach (var syntax in method.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax()))
+            foreach (var syntax in Syntaxes(method))
             {
-                var model = Model(syntax.SyntaxTree);
-                foreach (var node in syntax.DescendantNodes())
+                foreach (var operation in Operations(syntax, Model(syntax.SyntaxTree)).SelectMany(o => o.DescendantsAndSelf()))
                 {
-                    var targets = node switch
-                    {
-                        AssignmentExpressionSyntax assignment when assignment.Parent is not InitializerExpressionSyntax
-                            => assignment.Left is TupleExpressionSyntax tuple
-                                ? tuple.Arguments.Select(argument => argument.Expression)
-                                : [assignment.Left],
-                        PrefixUnaryExpressionSyntax prefix when prefix.IsKind(SyntaxKind.PreIncrementExpression) || prefix.IsKind(SyntaxKind.PreDecrementExpression)
-                            => [prefix.Operand],
-                        PostfixUnaryExpressionSyntax postfix when postfix.IsKind(SyntaxKind.PostIncrementExpression) || postfix.IsKind(SyntaxKind.PostDecrementExpression)
-                            => [postfix.Operand],
-                        _ => []
-                    };
-
-                    if (targets.Any(target => model.GetSymbolInfo(target).Symbol is IPropertySymbol { SetMethod: { IsInitOnly: false } } property
-                                              && types.Contains(property.ContainingType.OriginalDefinition)))
+                    if (AssignmentTargets(operation).Any(target =>
+                            target is IPropertyReferenceOperation { Property.SetMethod: { IsInitOnly: false } } reference
+                            && types.Contains(reference.Property.ContainingType.OriginalDefinition)))
                     {
                         return true;
                     }

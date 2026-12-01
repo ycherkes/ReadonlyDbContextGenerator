@@ -1,3 +1,4 @@
+using System.Reflection;
 using Microsoft.CodeAnalysis;
 
 namespace UnitTests;
@@ -46,10 +47,11 @@ public class MemberTransferTests
             }
             """);
 
-        var order = GeneratorHarness.RunAndAssertCompiles(source).GeneratedSource("ReadOnlyOrder.g.cs");
+        var order = GeneratorHarness.RunAndAssertCompiles([source], out var output).GeneratedSource("ReadOnlyOrder.g.cs");
 
         Assert.Contains("this.Number = number;", order);
         Assert.DoesNotContain("SetNumber", order);
+        Assert.Equal("A-1", Property(Construct(output, "Sample.Generated.ReadOnlyOrder", "A-1"), "Number"));
     }
 
     [Fact]
@@ -203,6 +205,232 @@ public class MemberTransferTests
     }
 
     [Fact]
+    public void LocalsWrittenByRemovedStatementsAreRemovedToo()
+    {
+        var source = Entity("""
+            public Order(string number) { string normalized; Normalize(number, out normalized); Number = normalized; }
+            public int Id { get; private set; }
+            public string Number { get; private set; } = "";
+            private static void Normalize(string value, out string result) { result = value.Trim(); }
+            """);
+
+        var order = GeneratorHarness.RunAndAssertCompiles([source], out var output).GeneratedSource("ReadOnlyOrder.g.cs");
+
+        Assert.DoesNotContain("Number = normalized", order);
+        Assert.Equal("A-1", Property(Construct(output, "Sample.Generated.ReadOnlyOrder", "A-1"), "Number"));
+    }
+
+    [Fact]
+    public void LocalFunctionsUsedBeforeTheirDeclarationAreRemovedWithTheirCalls()
+    {
+        var source = Entity("""
+            public Order(string number) { Initialize(); void Initialize() { Touch(); } Number = number; }
+            public int Id { get; private set; }
+            public string Number { get; private set; } = "";
+            private void Touch() { }
+            """);
+
+        var order = GeneratorHarness.RunAndAssertCompiles(source).GeneratedSource("ReadOnlyOrder.g.cs");
+
+        Assert.DoesNotContain("Initialize", order);
+    }
+
+    [Fact]
+    public void ValuesAssignedByBaseConstructorsAndDeconstructionAreNotOverwritten()
+    {
+        var source = Entity("""
+            public Order(string name, int id) : base(name) { (Code, Id) = (name.Trim(), id); Touch(); }
+            public int Id { get; private set; }
+            public string Code { get; private set; } = "";
+            private void Touch() { }
+            """, extraTypes: """
+            public abstract class Named
+            {
+                protected Named(string name) { Name = name.ToUpperInvariant(); }
+                public string Name { get; protected set; } = "";
+            }
+            """).Replace("public class Order", "public class Order : Named");
+
+        var order = GeneratorHarness.RunAndAssertCompiles([source], out var output).GeneratedSource("ReadOnlyOrder.g.cs");
+
+        Assert.DoesNotContain("this.Name = name", order);
+        Assert.DoesNotContain("this.Code = ", order);
+        var instance = Construct(output, "Sample.Generated.ReadOnlyOrder", " abc ", 7);
+        Assert.Equal(" ABC ", Property(instance, "Name"));
+        Assert.Equal("abc", Property(instance, "Code"));
+        Assert.Equal(7, Property(instance, "Id"));
+    }
+
+    [Fact]
+    public void PrefixedPropertyNamesThatEfCoreBindsAreAssigned()
+    {
+        var source = Entity("""
+            public Order(string number) { SetNumber(number); }
+            public int Id { get; private set; }
+            public string _number { get; private set; } = "";
+            private void SetNumber(string value) { _number = value; }
+            """);
+
+        var order = GeneratorHarness.RunAndAssertCompiles(source).GeneratedSource("ReadOnlyOrder.g.cs");
+
+        Assert.Contains("this._number = number;", order);
+    }
+
+    [Fact]
+    public void BlockingFollowsOverridesAndInterfaceImplementations()
+    {
+        var source = """
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Sample
+            {
+                public interface ICounter { int Count(); }
+
+                public abstract class Shape
+                {
+                    public int Id { get; set; }
+                    public int Hits { get; set; }
+                    public abstract int Compute();
+                    public int Size => Compute();
+                }
+
+                public class Square : Shape, ICounter
+                {
+                    public int Value { get; set; }
+                    public override int Compute() { Hits = 1; return 2; }
+                    int ICounter.Count() { Value++; return Value; }
+                    public int Shown => ((ICounter)this).Count();
+                }
+
+                public class ApplicationContext : DbContext
+                {
+                    public DbSet<Square> Squares { get; set; } = null!;
+                }
+            }
+            """;
+
+        var result = GeneratorHarness.RunAndAssertCompiles(source);
+
+        Assert.Contains(result.Diagnostics, d => d.Id == "RDCTX003" && d.GetMessage().Contains("Sample.Shape.Size"));
+        Assert.Contains(result.Diagnostics, d => d.Id == "RDCTX003" && d.GetMessage().Contains("Sample.Square.Shown"));
+        Assert.DoesNotContain("Compute", result.GeneratedSource("ReadOnlySquare.g.cs"));
+        Assert.DoesNotContain("Compute", result.GeneratedSource("ReadOnlyShape.g.cs"));
+    }
+
+    [Fact]
+    public void NestedDeconstructionIntoAPropertyIsDetected()
+    {
+        var source = Entity("""
+            public int Id { get; private set; }
+            public int Value { get; private set; }
+            public int Shown => Helper();
+            private int Helper() { int x, y; ((Value, x), y) = ((1, 2), 3); return x + y; }
+            """, onModelCreating: "protected override void OnModelCreating(ModelBuilder b) => b.Entity<Order>().Ignore(o => o.Shown);");
+
+        var result = GeneratorHarness.RunAndAssertCompiles(source);
+
+        Assert.Contains(result.Diagnostics, d => d.Id == "RDCTX003");
+        Assert.DoesNotContain("Helper", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+    }
+
+    [Fact]
+    public void RemovedOperatorsAndConversionsAreDetectedAndPairedOperatorsGoTogether()
+    {
+        var source = Entity("""
+            public int Id { get; private set; }
+            public int Hits { get; private set; }
+            public static implicit operator int(Order order) { order.Hits = 1; return order.Id; }
+            public int Value => this;
+            public static bool operator ==(Order? a, Order? b) { if (a is not null) a.Hits = 1; return ReferenceEquals(a, b); }
+            public static bool operator !=(Order? a, Order? b) => !ReferenceEquals(a, b);
+            public override bool Equals(object? obj) => ReferenceEquals(this, obj);
+            public override int GetHashCode() => Id;
+            """, onModelCreating: "protected override void OnModelCreating(ModelBuilder b) => b.Entity<Order>().Ignore(o => o.Value);");
+
+        var order = GeneratorHarness.RunAndAssertCompiles(source).GeneratedSource("ReadOnlyOrder.g.cs");
+
+        Assert.Contains("Value => throw new global::System.NotSupportedException", order);
+        Assert.DoesNotContain("operator ==", order);
+        Assert.DoesNotContain("operator !=", order);
+        Assert.DoesNotContain("implicit operator", order);
+    }
+
+    [Fact]
+    public void BothPartsOfAPartialMethodAreCopied()
+    {
+        var source = """
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Sample
+            {
+                public partial class Order
+                {
+                    public int Id { get; set; }
+                    public int Total { get { var value = 1; Adjust(ref value); return value; } }
+                    partial void Adjust(ref int value);
+                }
+
+                public partial class Order
+                {
+                    partial void Adjust(ref int value) { value = 42; }
+                }
+
+                public class ApplicationContext : DbContext
+                {
+                    public DbSet<Order> Orders { get; set; } = null!;
+                }
+            }
+            """;
+
+        var result = GeneratorHarness.RunAndAssertCompiles([source], out var output);
+
+        Assert.Contains("value = 42", result.GeneratedSource("ReadOnlyOrder_1.g.cs"));
+        Assert.Equal(42, Property(Construct(output, "Sample.Generated.ReadOnlyOrder"), "Total"));
+    }
+
+    [Fact]
+    public void StaticMembersOfCopiedTypesPointAtTheReadonlyTypeKeepingTypeArguments()
+    {
+        var source = """
+            using System;
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Sample
+            {
+                public sealed class Status
+                {
+                    public static readonly Status Draft = new(1);
+                    private Status(int value) { Value = value; }
+                    public int Value { get; }
+                    public static Status FromValue(int value) => Status.Draft;
+                }
+
+                public abstract class Entity<TId>
+                {
+                    public TId Id { get; set; } = default!;
+                    public static string Describe() => typeof(TId).Name;
+                }
+
+                public class Order : Entity<Guid>
+                {
+                    public Status Status { get; set; } = Status.FromValue(1);
+                    public string Label { get; set; } = Entity<Guid>.Describe();
+                }
+
+                public class ApplicationContext : DbContext
+                {
+                    public DbSet<Order> Orders { get; set; } = null!;
+                }
+            }
+            """;
+
+        var result = GeneratorHarness.RunAndAssertCompiles(source);
+
+        Assert.Contains("=> ReadOnlyStatus.Draft", result.GeneratedSource("ReadOnlyStatus.g.cs"));
+        Assert.Contains("ReadOnlyEntity<Guid>.Describe()", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+    }
+
+    [Fact]
     public void GenericBaseClassKeepsItsTypeArguments()
     {
         var source = """
@@ -237,4 +465,17 @@ public class MemberTransferTests
         var id = output.GetTypeByMetadataName("Sample.Generated.ReadOnlyOrder")!.BaseType!.BaseType!.GetMembers("Id").OfType<IPropertySymbol>().Single();
         Assert.Equal("System.Guid", id.Type.ToDisplayString());
     }
+
+    /// <summary>Creates an instance of a generated type, through a non-public constructor if needed.</summary>
+    private static object Construct(Compilation output, string typeName, params object[] arguments)
+    {
+        using var stream = new MemoryStream();
+        var emit = output.Emit(stream);
+        Assert.True(emit.Success, string.Join(Environment.NewLine, emit.Diagnostics));
+        var type = Assembly.Load(stream.ToArray()).GetType(typeName, throwOnError: true)!;
+        return Activator.CreateInstance(type, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, arguments, null)!;
+    }
+
+    private static object? Property(object instance, string name) =>
+        instance.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!.GetValue(instance);
 }

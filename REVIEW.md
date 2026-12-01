@@ -14,6 +14,7 @@ Status as of **v0.3.0** (2026-12-01). This document replaces the earlier review 
 | Review of the design review | 2026-11-17 | v0.2.7 | Corrections to the design review's recommendations |
 | Improvements assessment | 2026-11-22 | v0.2.8 | EF model parity, name collisions, nullable context, configurations |
 | DDD readiness probe | 2026-12-01 | v0.2.8 → v0.2.9 | 27 rich-domain-model scenarios run end to end ([DddScenarioTests](tests/UnitTests/DddScenarioTests.cs)) |
+| Codex review of PR #28 | 2026-12-01 | v0.3.0 (unreleased) | Static review of DDD stage 2: 14 findings (11 build-breaking edge cases, 3 silent behaviour changes), all reproduced and fixed before release |
 | Codex review of PR #27 | 2026-12-01 | v0.2.9 (unreleased) | Two passes over the v0.2.9 changes. First pass: 4 build-breaking edge cases and 1 test-design issue. Second pass: 4 more cases, 3 of them introduced by the first-pass fixes. All reproduced; all fixed before release except R6 |
 
 Every open finding below was re-checked against the v0.3.0 code. **Verified** means a test reproduces it; *code* means it was established by reading the code.
@@ -130,6 +131,7 @@ Both limitations are described in the README.
 | Constructor parameters and bodies were not rewritten (`Customer(Address address)` assigned `Address` to a `ReadOnlyAddress` property). | v0.3.0 |
 | All methods were removed while their callers were kept: constructors calling `SetNumber()` or `AddDomainEvent()`, computed properties calling helpers, operators calling `EqualOperator`. Methods are now copied when copied code needs them; constructors lose calls to the others. | v0.3.0 |
 | Generic entity base classes lost their type arguments (`ReadOnlyOrder : ReadOnlyEntity`). | v0.3.0 |
+| Codex review of v0.3.0: blocking did not follow dispatch (an abstract member without its blocked override); writes in explicit interface implementations, operators and nested deconstruction were not detected; partial method implementations were lost; dropped operators and implicit conversions were not detected, and paired operators were dropped one at a time; constructor pruning missed locals written through `out` and local functions used before their declaration; added constructor assignments overwrote values set by base constructors or deconstruction and missed `_x`/`m_x` property names; static fields and generic receivers in copied code kept the mutable type; R6 aliases could target file-local types. | v0.3.0 |
 | Namespace-scoped usings copied in v0.2.9 took precedence over types of the entity's own namespace, silently changing a property type (R6). Conflicting types now get an alias; generic types cannot be aliased. | v0.3.0 |
 | Nested entity types with the same name in one namespace (`Sales.Item`, `Billing.Item`) got the same generated name, and generation failed with a duplicate source file name. The collision suffix now includes containing types (`ReadOnlyItem_Sample_Sales`); names that still coincide are numbered. | v0.2.9 |
 

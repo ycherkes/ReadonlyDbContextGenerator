@@ -215,6 +215,37 @@ public class NamespaceScopedUsingTests
     }
 
     [Fact]
+    public void DoesNotAliasTypesTheGeneratedFileCannotSee()
+    {
+        // Sample.Domain.Token is file-local to another file, and the entity does not use the name Token.
+        GeneratorHarness.RunAndAssertCompiles([
+            "namespace Lib { public struct Token { public int Value; } }",
+            "namespace Sample.Domain { file struct Token { } }",
+            """
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Sample.Domain
+            {
+                using Lib;
+
+                public class Product
+                {
+                    public int Id { get; set; }
+                    public int Count { get; set; }
+                }
+            }
+
+            namespace Sample.Data
+            {
+                public class ApplicationContext : DbContext
+                {
+                    public DbSet<Sample.Domain.Product> Products { get; set; } = null!;
+                }
+            }
+            """]);
+    }
+
+    [Fact]
     public void ResolvesNestedNamespaceBlocksWithInnermostAliasWinning()
     {
         var source = """
