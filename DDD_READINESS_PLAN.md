@@ -106,6 +106,8 @@ CI лишається зеленим, а прогрес видно за кіль
 
 ## Етап 2. Політика перенесення members сутності, v0.3.0
 
+До етапу також входить **R6** з [REVIEW.md](REVIEW.md): скопійовані namespace-scoped usings мають пріоритет над типами власного namespace сутності, і тип властивості може мовчки змінитися. Виправлення: alias для конфліктних типів у згенерованому блоці (`using Token = global::Sample.Domain.Token;`); для generic-типів потрібна кваліфікація посилань. Тест уже є, зараз він пропущений: `TypesOfTheEntityNamespaceTakePrecedenceOverNamespaceScopedImports`.
+
 Зараз `ModifyEntitySyntax` ([CodeGenerator.cs:284](src/ReadonlyDbContextGenerator/CodeGenerator.cs:284)):
 
 - переписує поля й властивості;

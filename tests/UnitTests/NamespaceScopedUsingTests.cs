@@ -150,6 +150,71 @@ public class NamespaceScopedUsingTests
     }
 
     [Fact]
+    public void KeepsNullableTypeArgumentsOfQualifiedAliases()
+    {
+        var source = """
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Sample
+            {
+                using Names = System.Collections.Generic.List<string?>;
+
+                public class Widget
+                {
+                    public int Id { get; set; }
+                    public Names Tags { get; set; } = new();
+                }
+
+                public class ApplicationContext : DbContext
+                {
+                    public DbSet<Widget> Widgets { get; set; } = null!;
+                }
+            }
+            """;
+
+        GeneratorHarness.RunAndAssertCompiles([source], out var output);
+
+        var tags = (INamedTypeSymbol)output.GetTypeByMetadataName("Sample.Generated.ReadOnlyWidget")!.GetMembers("Tags").OfType<IPropertySymbol>().Single().Type;
+        Assert.Equal(NullableAnnotation.Annotated, tags.TypeArgumentNullableAnnotations[0]);
+    }
+
+    [Fact(Skip = "REVIEW.md R6: a namespace-scoped import takes precedence over the entity's own namespace in generated code.")]
+    public void TypesOfTheEntityNamespaceTakePrecedenceOverNamespaceScopedImports()
+    {
+        var types = """
+            namespace Lib { public struct Token { public int Value; } }
+            namespace Sample.Domain { public struct Token { public long Value; } }
+            """;
+        var source = """
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Sample.Domain
+            {
+                using Lib;
+
+                public class Product
+                {
+                    public int Id { get; set; }
+                    public Token Token { get; set; }
+                }
+            }
+
+            namespace Sample.Data
+            {
+                public class ApplicationContext : DbContext
+                {
+                    public DbSet<Sample.Domain.Product> Products { get; set; } = null!;
+                }
+            }
+            """;
+
+        GeneratorHarness.RunAndAssertCompiles([types, source], out var output);
+
+        var token = output.GetTypeByMetadataName("Sample.Generated.ReadOnlyProduct")!.GetMembers("Token").OfType<IPropertySymbol>().Single();
+        Assert.Equal("Sample.Domain.Token", token.Type.ToDisplayString());
+    }
+
+    [Fact]
     public void ResolvesNestedNamespaceBlocksWithInnermostAliasWinning()
     {
         var source = """

@@ -487,6 +487,15 @@ internal static class CodeGenerator
                         {
                             prop = prop.WithType(newTypeSyntax);
                         }
+                        else
+                        {
+                            // Built from the symbol rather than copied: the original syntax may be an alias
+                            // (`using Lines = ICollection<Line>;`) that still names the mutable element type.
+                            var collectionTypeName = ((INamedTypeSymbol)propTypeSymbol).OriginalDefinition.ToDisplayString(
+                                SymbolDisplayFormat.FullyQualifiedFormat.WithGenericsOptions(SymbolDisplayGenericsOptions.None));
+                            TypeSyntax keptTypeSyntax = SyntaxFactory.ParseTypeName($"{collectionTypeName}<{newNavigationType}>");
+                            prop = prop.WithType(isNullableReference ? SyntaxFactory.NullableType(keptTypeSyntax) : keptTypeSyntax);
+                        }
                     }
 
                     // Handle scalar properties and make them init-only
@@ -1209,14 +1218,34 @@ internal static class CodeGenerator
     /// </summary>
     private static CompilationUnitSyntax WithNullableContext(CompilationUnitSyntax compilationUnit, SyntaxNode originalDeclaration, SemanticModel semanticModel)
     {
-        var nullableContext = semanticModel.GetNullableContext(originalDeclaration.SpanStart);
-        if ((nullableContext & NullableContext.AnnotationsEnabled) == 0)
+        static bool AnnotationsEnabled(SemanticModel model, int position) =>
+            (model.GetNullableContext(position) & NullableContext.AnnotationsEnabled) != 0;
+
+        // The copied usings come from the original file and from the namespaces around the declaration; each
+        // keeps the annotation context it had there, which can differ from the declaration's own context.
+        var copiedUsings = GetCompilationUnit(originalDeclaration).Usings
+            .Concat(originalDeclaration.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().SelectMany(ns => ns.Usings));
+        var usingsAnnotated = copiedUsings.Any(directive => AnnotationsEnabled(semanticModel, directive.SpanStart));
+        var declarationAnnotated = AnnotationsEnabled(semanticModel, originalDeclaration.SpanStart);
+
+        if (!usingsAnnotated && !declarationAnnotated)
         {
             return compilationUnit;
         }
 
-        var directive = SyntaxFactory.ParseLeadingTrivia("#nullable enable annotations" + Environment.NewLine);
-        return compilationUnit.WithLeadingTrivia(directive.AddRange(compilationUnit.GetLeadingTrivia()));
+        var enable = SyntaxFactory.ParseLeadingTrivia("#nullable enable annotations" + Environment.NewLine);
+        compilationUnit = compilationUnit.WithLeadingTrivia(enable.AddRange(compilationUnit.GetLeadingTrivia()));
+
+        if (declarationAnnotated)
+        {
+            return compilationUnit;
+        }
+
+        // Annotations are needed for the usings only: switch them off again before the generated type.
+        var typeDeclaration = compilationUnit.DescendantNodes().OfType<BaseTypeDeclarationSyntax>().First();
+        var disable = SyntaxFactory.ParseLeadingTrivia("#nullable disable" + Environment.NewLine);
+        return compilationUnit.ReplaceNode(typeDeclaration,
+            typeDeclaration.WithLeadingTrivia(disable.AddRange(typeDeclaration.GetLeadingTrivia())));
     }
 
     private static UsingDirectiveSyntax QualifyUsingDirective(UsingDirectiveSyntax directive, SemanticModel semanticModel)
@@ -1227,8 +1256,10 @@ internal static class CodeGenerator
         }
 
         // Alias targets must use System.String/System.Int32 rather than predefined type keywords.
+        // Nullable annotations of type arguments are kept: `using Names = List<string?>;` must not lose the `?`.
         var format = SymbolDisplayFormat.FullyQualifiedFormat
-            .WithMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.EscapeKeywordIdentifiers);
+            .WithMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.EscapeKeywordIdentifiers
+                                      | SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier);
         var qualifiedName = SyntaxFactory.ParseName(target.ToDisplayString(format)).WithTriviaFrom(directive.Name);
         return directive.WithName(qualifiedName);
     }

@@ -128,6 +128,40 @@ public class CollectionNavigationTests
     }
 
     [Fact]
+    public void KeptCollectionTypeDoesNotReuseAnAliasOfTheMutableElement()
+    {
+        var source = """
+            using System.Collections.Generic;
+            using Microsoft.EntityFrameworkCore;
+            using Lines = System.Collections.Generic.ICollection<Sample.Line>;
+
+            namespace Sample
+            {
+                public class Line
+                {
+                    public int Id { get; set; }
+                }
+
+                public class Order
+                {
+                    private List<Line> _lines = new();
+                    public int Id { get; set; }
+                    public Lines Children { get => _lines; set => _lines = (List<Line>)value; }
+                }
+
+                public class ApplicationContext : DbContext
+                {
+                    public DbSet<Order> Orders { get; set; } = null!;
+                }
+            }
+            """;
+
+        var order = GeneratorHarness.RunAndAssertCompiles(source).GeneratedSource("ReadOnlyOrder.g.cs");
+
+        Assert.Contains("global::System.Collections.Generic.ICollection<ReadOnlyLine> Children", order);
+    }
+
+    [Fact]
     public void DoesNotTreatDictionaryAsCollectionOfItsKeys()
     {
         var source = """

@@ -14,7 +14,7 @@ Status as of **v0.2.9** (2026-12-01). This document replaces the earlier review 
 | Review of the design review | 2026-11-17 | v0.2.7 | Corrections to the design review's recommendations |
 | Improvements assessment | 2026-11-22 | v0.2.8 | EF model parity, name collisions, nullable context, configurations |
 | DDD readiness probe | 2026-12-01 | v0.2.8 → v0.2.9 | 27 rich-domain-model scenarios run end to end ([DddScenarioTests](tests/UnitTests/DddScenarioTests.cs)) |
-| Codex review of PR #27 | 2026-12-01 | v0.2.9 (unreleased) | Static review of the v0.2.9 changes: 4 build-breaking edge cases and 1 test-design issue, all reproduced and fixed before release |
+| Codex review of PR #27 | 2026-12-01 | v0.2.9 (unreleased) | Two passes over the v0.2.9 changes. First pass: 4 build-breaking edge cases and 1 test-design issue. Second pass: 4 more cases, 3 of them introduced by the first-pass fixes. All reproduced; all fixed before release except R6 |
 
 Every open finding below was re-checked against the v0.2.9 code. **Verified** means a test reproduces it; *code* means it was established by reading the code.
 
@@ -64,6 +64,7 @@ Priority: **P0** gives a wrong EF model or broken build for common code. **P1** 
 
 | ID | P | Finding | Evidence | Planned in |
 |---|---|---|---|---|
+| R6 | P1 | **Silent type change, introduced in v0.2.9.** Namespace-scoped usings are copied into the generated namespace, where they take precedence over the entity's own namespace (which is imported at file level). In `namespace Sample.Domain { using Lib; ... public Token Token ... }` with both `Sample.Domain.Token` and `Lib.Token`, the original property is `Sample.Domain.Token` but the generated one is `Lib.Token`. No error is reported; the readonly model maps a different type. | Verified (skipped test `TypesOfTheEntityNamespaceTakePrecedenceOverNamespaceScopedImports`) | DDD stage 2: alias the conflicting types of the entity's namespace in the generated block (`using Token = global::Sample.Domain.Token;`); generic types cannot be aliased and need qualification |
 | R5 | P2 | Usings of nested namespace blocks keep their precedence by being placed in nested blocks of the generated namespace. When the generated namespace has fewer segments than there are nested blocks with usings (generated namespace `Generated`, entity in `namespace A { using X; namespace B { using Y; ... } }`), the outer levels share one block, and two imports there that contain the same type name make it ambiguous (CS0104). | *code* | Not yet planned: qualify copied type references semantically |
 | R3 | P1 | Generation is global and implicit. Every `DbContext` gets a twin, including test and migration contexts. The namespace is the common prefix of *all* contexts, entities and configurations, so adding an entity in another namespace renames every generated type. There is no way to configure the namespace, prefix or collection type. | *code* | Query model §8.3, §8.4 |
 
@@ -128,6 +129,7 @@ Both limitations are described in the README.
 | Contexts or configurations with the same short name in different namespaces produced duplicate hint names, so the generator crashed and all generated code disappeared. They now get distinct names (`ReadOnlyAppDbContext_Sales`), like entities. | v0.2.9 |
 | Configurations were deduplicated by entity type. A second configuration of the same entity was applied with the original, mutable type, which put that type in the readonly model. | v0.2.9 |
 | One exception anywhere in generation removed the generated code of every context. Each entity, configuration and context is now generated in isolation, and `RDCTX002` names the failed item at its declaration. | v0.2.9 |
+| Codex review of v0.2.9, second pass: a kept collection type written through an alias still named the mutable element (CS0266); qualified namespace-scoped aliases lost the `?` of type arguments; copied usings with annotations enabled lost them when the declaration had annotations disabled (CS8669). | v0.2.9 |
 | Codex review of v0.2.9: interface-typed collection getters (`ISet<Line> Lines => _set`) did not compile after re-typing; a numbered name could repeat another type's name; imports of nested namespace blocks became ambiguous when merged; the generated interface lost the nullable context of copied aliases; expected-failure scenarios accepted any failure. | v0.2.9 |
 | Nested entity types with the same name in one namespace (`Sales.Item`, `Billing.Item`) got the same generated name, and generation failed with a duplicate source file name. The collision suffix now includes containing types (`ReadOnlyItem_Sample_Sales`); names that still coincide are numbered. | v0.2.9 |
 
@@ -137,7 +139,7 @@ The improvements assessment recommended `#nullable enable` in every file. v0.2.9
 
 | # | Items | Why | Breaking |
 |---|---|---|---|
-| 1 | E1, E2, E3 (DDD stage 2) | Common entity code does not compile | Generated members change |
+| 1 | R6, E1, E2, E3 (DDD stage 2) | R6 silently changes a mapped type; common entity code does not compile | Generated members change |
 | 2 | A2, A3, A1 (DDD stage 3) | Runtime failures against a real schema | Generated types change for converted ids |
 | 3 | A5 | Noisy configurations | No |
 | 4 | I1 | IDE performance | No |
