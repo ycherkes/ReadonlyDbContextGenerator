@@ -1,0 +1,8 @@
+<Project>
+  <!-- Readonly counterparts of entities from referenced projects are built from metadata and need private members
+       (private setters, backing fields, private fields). Reference assemblies, which the compiler gets for project
+       references by default, omit them. Compile against implementation assemblies unless the project decides. -->
+  <PropertyGroup>
+    <CompileUsingReferenceAssemblies Condition="'$(CompileUsingReferenceAssemblies)' == ''">false</CompileUsingReferenceAssemblies>
+  </PropertyGroup>
+</Project>

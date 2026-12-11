@@ -84,6 +84,8 @@ Methods are copied to readonly entities only when copied code needs them; behavi
 
 EF Core derives some store names from type names: the table of an entity without a `DbSet`, default discriminator values, shadow foreign keys of relationships without a navigation (`HasOne<Customer>().WithMany()` gives `CustomerId`), implicit many-to-many join tables, and columns it prefixes with the type name to resolve a clash between TPH siblings. Readonly types are named `ReadOnlyX`, so every readonly context gets a model finalizing convention (`{ReadOnlyContext}.StoreNames.g.cs`) that restores the original names. It changes only names that are not configured explicitly, so `ToTable`, `HasColumnName`, `HasValue` and `HasForeignKey("...")` are kept as written.
 
+Names EF Core builds from navigation names (column prefixes of owned types, foreign keys named after a navigation) are left as they are, because navigations keep their names, even when a navigation is named like a readonly type (`ReadOnlyAddress`).
+
 The convention is registered in `ConfigureConventions`: the generated context overrides it, or, when your context overrides it, the copied override registers the convention at the end. It needs EF Core 7 or later; with older versions warning `RDCTX005` asks you to configure these names explicitly. Without a relational provider only discriminator values are restored.
 
 ## Entities in another project
@@ -94,6 +96,8 @@ Entities may be declared in another project than the `DbContext`, such as a Clea
 - encapsulated collections become `IReadOnlyCollection<ReadOnlyX>` over their backing field (`_lines`), and private fields are kept for `HasField` and `Property("_x")`;
 - base classes such as `Entity<TId>` are generated as well, and converted types (ids, smart enums) keep their original type;
 - behaviour is not: method and computed-property bodies exist only as IL. A computed property that the readonly context or a configuration references (for example `Ignore(o => o.Gross)`) gets a getter that throws `NotSupportedException`, reported with warning `RDCTX004`.
+
+Private setters, backing fields and private fields are not in reference assemblies, which the compiler gets for project references by default. The package therefore sets `<CompileUsingReferenceAssemblies>false</CompileUsingReferenceAssemblies>` in the project that references it, unless the project sets the property itself; the project then also recompiles when the implementation of a referenced project changes. When entities still come from a reference assembly (the property set to `true`, the generator referenced without its package), warning `RDCTX008` says so.
 
 Readonly types are `partial`. To give a computed member a body, declare it in your own part of the readonly type, in the generated namespace of the project that owns the `DbContext`:
 

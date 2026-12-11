@@ -50,23 +50,45 @@ internal static class StoreNamesSnapshots
                                 if (entityType.GetDiscriminatorValue() is string discriminator
                                     && IsByConvention(entityType.GetDiscriminatorValueConfigurationSource())
                                     && discriminator == entityType.ShortName()
-                                    && Restore(discriminator) is { } originalDiscriminator)
+                                    && Restore(discriminator, NoNames) is { } originalDiscriminator)
                                 {
                                     entityType.SetDiscriminatorValue(originalDiscriminator);
                                 }
                             }
                         }
 
+                        private static readonly string[] NoNames = global::System.Array.Empty<string>();
+
                         private static bool IsByConvention(global::Microsoft.EntityFrameworkCore.Metadata.ConfigurationSource? source) =>
                             source is null or global::Microsoft.EntityFrameworkCore.Metadata.ConfigurationSource.Convention;
 
-                        /// <summary>The name with readonly type names replaced by the original ones; null when it has none.</summary>
-                        private static string? Restore(string name)
+                        /// <summary>
+                        /// The name with readonly type names replaced by the original ones, except inside the given navigation names;
+                        /// null when nothing is replaced.
+                        /// </summary>
+                        private static string? Restore(string name, global::System.Collections.Generic.IReadOnlyList<string> navigationNames)
                         {
                             var result = new global::System.Text.StringBuilder(name.Length);
                             var changed = false;
                             for (var i = 0; i < name.Length;)
                             {
+                                var kept = false;
+                                foreach (var navigationName in navigationNames)
+                                {
+                                    if (navigationName.Length > 0 && string.CompareOrdinal(name, i, navigationName, 0, navigationName.Length) == 0)
+                                    {
+                                        result.Append(navigationName);
+                                        i += navigationName.Length;
+                                        kept = true;
+                                        break;
+                                    }
+                                }
+
+                                if (kept)
+                                {
+                                    continue;
+                                }
+
                                 var matched = false;
                                 foreach (var (readOnly, original) in TypeNames)
                                 {

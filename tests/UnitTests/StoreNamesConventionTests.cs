@@ -31,6 +31,19 @@ namespace UnitTests
         public string Text { get; set; } = "";
     }
 
+    public sealed class StoreAddress
+    {
+        public string Street { get; set; } = "";
+    }
+
+    /// <summary>Navigations whose names look like readonly type names: names derived from them are the same in both models.</summary>
+    public sealed class StoreCustomer
+    {
+        public int Id { get; set; }
+        public StoreAddress ReadOnlyStoreAddress { get; set; } = new();
+        public StoreLabel? ReadOnlyStoreLabel { get; set; }
+    }
+
     /// <summary>
     /// Store names that EF Core derives from type names (no DbSet for <see cref="StoreLabel"/>, default
     /// discriminators, a shadow foreign key without navigation) next to names configured explicitly with values that
@@ -45,6 +58,7 @@ namespace UnitTests
             modelBuilder.Entity<StoreCircle>();
             modelBuilder.Entity<StoreSquare>();
             modelBuilder.Entity<StoreLabel>().HasOne<StoreShape>().WithMany();
+            modelBuilder.Entity<StoreCustomer>().OwnsOne(c => c.ReadOnlyStoreAddress);
             modelBuilder.Entity<StoreNote>(note =>
             {
                 note.ToTable("ReadOnlyStoreNote");
@@ -68,6 +82,8 @@ namespace UnitTests
             Assert.Contains("Shapes discriminator=StoreCircle", expected);
             Assert.Contains("ReadOnlyStoreNote.ReadOnlyStoreLabelText", expected);
             Assert.Contains("ReadOnlyStoreNote.ReadOnlyStoreLabelId", expected);
+            Assert.Contains("StoreCustomer.ReadOnlyStoreAddress_Street", expected);
+            Assert.Contains("StoreCustomer.ReadOnlyStoreLabelId", expected);
             Assert.Equal(expected, Describe(readOnly.Model));
         }
 
@@ -86,6 +102,7 @@ namespace UnitTests
                 original.Add(label);
                 original.Entry(label).Property("StoreShapeId").CurrentValue = circle.Id;
                 original.Add(new StoreNote { Text = "note" });
+                original.Add(new StoreCustomer { ReadOnlyStoreAddress = new StoreAddress { Street = "Main" }, ReadOnlyStoreLabel = label });
                 original.SaveChanges();
             }
 
@@ -94,6 +111,9 @@ namespace UnitTests
             Assert.Equal(2, Assert.IsType<Generated.ReadOnlyStoreCircle>(Assert.Single(readOnly.Shapes)).Radius);
             Assert.Equal("round", Assert.Single(readOnly.Set<Generated.ReadOnlyStoreLabel>()).Text);
             Assert.Equal("note", Assert.Single(readOnly.Set<Generated.ReadOnlyStoreNote>()).Text);
+            var customer = Assert.Single(readOnly.Set<Generated.ReadOnlyStoreCustomer>().Include(c => c.ReadOnlyStoreLabel));
+            Assert.Equal("Main", customer.ReadOnlyStoreAddress.Street);
+            Assert.Equal("round", customer.ReadOnlyStoreLabel?.Text);
         }
 
         [Fact]
