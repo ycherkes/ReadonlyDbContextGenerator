@@ -154,7 +154,7 @@ internal sealed class StoreNamesConventionEmitter
         builder.AppendLine("                    if (entityType.GetDiscriminatorValue() is string discriminator");
         builder.AppendLine("                        && IsByConvention(entityType.GetDiscriminatorValueConfigurationSource())");
         builder.AppendLine("                        && discriminator == entityType.ShortName()");
-        builder.AppendLine("                        && Restore(discriminator) is { } originalDiscriminator)");
+        builder.AppendLine("                        && Restore(discriminator, NoNames) is { } originalDiscriminator)");
         builder.AppendLine("                    {");
         builder.AppendLine("                        entityType.SetDiscriminatorValue(originalDiscriminator);");
         builder.AppendLine("                    }");
@@ -167,11 +167,24 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                        && entityType.GetTableName() is { } table");
             builder.AppendLine("                        && !DbSetNames.Contains(table)");
             builder.AppendLine("                        && (entityType.BaseType == null || table != entityType.BaseType.GetTableName())");
-            builder.AppendLine("                        && Restore(table) is { } originalTable)");
+            builder.AppendLine("                        && Restore(table, NavigationNames(entityType, null)) is { } originalTable)");
             builder.AppendLine("                    {");
             builder.AppendLine("                        tables.Add((entityType, originalTable));");
             builder.AppendLine("                    }");
+        }
+        builder.AppendLine("                }");
+        if (_isRelational)
+        {
             builder.AppendLine();
+            builder.AppendLine("                // Applied after all decisions: the table of a derived type is compared with the original name of its base.");
+            builder.AppendLine("                foreach (var (entityType, table) in tables)");
+            builder.AppendLine("                {");
+            builder.AppendLine("                    entityType.SetTableName(table);");
+            builder.AppendLine("                }");
+            builder.AppendLine();
+            builder.AppendLine("                // Columns after tables: a column name EF Core chose for one table is an override for that table's final name.");
+            builder.AppendLine("                foreach (var entityType in modelBuilder.Metadata.GetEntityTypes())");
+            builder.AppendLine("                {");
             builder.AppendLine("                    // Shadow properties that EF Core created (foreign keys named after the principal type; a name given in");
             builder.AppendLine("                    // HasForeignKey(\"...\") is explicit) and columns that EF Core renames in");
             builder.AppendLine("                    // the table, e.g. prefixes with the type name to resolve a clash between TPH siblings. A key of a type");
@@ -182,7 +195,7 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                        if (IsByConvention(property.GetColumnNameConfigurationSource())");
             builder.AppendLine("                            && (store == null ? property.GetColumnName() : property.GetColumnName(store.Value)) is { } column");
             builder.AppendLine("                            && ((property.IsShadowProperty() && IsByConvention(property.GetConfigurationSource())) || column != property.Name)");
-            builder.AppendLine("                            && Restore(column) is { } originalColumn)");
+            builder.AppendLine("                            && Restore(column, NavigationNames(entityType, property)) is { } originalColumn)");
             builder.AppendLine("                        {");
             builder.AppendLine("                            // A name EF Core chose for this table only (a TPH sibling clash) is an override for the table.");
             builder.AppendLine("                            if (store != null && column != property.GetColumnName())");
@@ -195,29 +208,75 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                            }");
             builder.AppendLine("                        }");
             builder.AppendLine("                    }");
-        }
-        builder.AppendLine("                }");
-        if (_isRelational)
-        {
-            builder.AppendLine();
-            builder.AppendLine("                // Applied after all decisions: the table of a derived type is compared with the original name of its base.");
-            builder.AppendLine("                foreach (var (entityType, table) in tables)");
-            builder.AppendLine("                {");
-            builder.AppendLine("                    entityType.SetTableName(table);");
             builder.AppendLine("                }");
         }
         builder.AppendLine("            }");
         builder.AppendLine();
+        builder.AppendLine("            private static readonly string[] NoNames = global::System.Array.Empty<string>();");
+        builder.AppendLine();
+        if (_isRelational)
+        {
+            builder.AppendLine("            /// <summary>");
+            builder.AppendLine("            /// Navigation names that EF Core builds store names from: the ownership navigations of an owned type (column");
+            builder.AppendLine("            /// prefixes) and the navigations a foreign key property is named after. Navigations keep their names in the");
+            builder.AppendLine("            /// readonly model, so these parts are already original even when they look like readonly type names.");
+            builder.AppendLine("            /// </summary>");
+            builder.AppendLine("            private static global::System.Collections.Generic.List<string> NavigationNames(");
+            builder.AppendLine("                global::Microsoft.EntityFrameworkCore.Metadata.IConventionEntityType entityType,");
+            builder.AppendLine("                global::Microsoft.EntityFrameworkCore.Metadata.IConventionProperty? property)");
+            builder.AppendLine("            {");
+            builder.AppendLine("                var names = new global::System.Collections.Generic.List<string>();");
+            builder.AppendLine("                for (var owned = entityType; owned.FindOwnership() is { } ownership; owned = ownership.PrincipalEntityType)");
+            builder.AppendLine("                {");
+            builder.AppendLine("                    if (ownership.PrincipalToDependent is { } navigation) names.Add(navigation.Name);");
+            builder.AppendLine("                }");
+            builder.AppendLine();
+            builder.AppendLine("                foreach (var foreignKey in property?.GetContainingForeignKeys() ?? global::System.Linq.Enumerable.Empty<global::Microsoft.EntityFrameworkCore.Metadata.IConventionForeignKey>())");
+            builder.AppendLine("                {");
+            builder.AppendLine("                    if (foreignKey.DependentToPrincipal is { } navigation) names.Add(navigation.Name);");
+            builder.AppendLine("                    foreach (var skipNavigation in foreignKey.GetReferencingSkipNavigations())");
+            builder.AppendLine("                    {");
+            builder.AppendLine("                        if (skipNavigation.Inverse is { } inverse) names.Add(inverse.Name);");
+            builder.AppendLine("                    }");
+            builder.AppendLine("                }");
+            builder.AppendLine();
+            builder.AppendLine("                // The longest first, so a navigation is not cut short by another that starts it.");
+            builder.AppendLine("                names.Sort((x, y) => y.Length.CompareTo(x.Length));");
+            builder.AppendLine("                return names;");
+            builder.AppendLine("            }");
+            builder.AppendLine();
+        }
+
         builder.AppendLine("            private static bool IsByConvention(global::Microsoft.EntityFrameworkCore.Metadata.ConfigurationSource? source) =>");
         builder.AppendLine("                source is null or global::Microsoft.EntityFrameworkCore.Metadata.ConfigurationSource.Convention;");
         builder.AppendLine();
-        builder.AppendLine("            /// <summary>The name with readonly type names replaced by the original ones; null when it has none.</summary>");
-        builder.AppendLine("            private static string? Restore(string name)");
+        builder.AppendLine("            /// <summary>");
+        builder.AppendLine("            /// The name with readonly type names replaced by the original ones, except inside the given navigation names;");
+        builder.AppendLine("            /// null when nothing is replaced.");
+        builder.AppendLine("            /// </summary>");
+        builder.AppendLine("            private static string? Restore(string name, global::System.Collections.Generic.IReadOnlyList<string> navigationNames)");
         builder.AppendLine("            {");
         builder.AppendLine("                var result = new global::System.Text.StringBuilder(name.Length);");
         builder.AppendLine("                var changed = false;");
         builder.AppendLine("                for (var i = 0; i < name.Length;)");
         builder.AppendLine("                {");
+        builder.AppendLine("                    var kept = false;");
+        builder.AppendLine("                    foreach (var navigationName in navigationNames)");
+        builder.AppendLine("                    {");
+        builder.AppendLine("                        if (navigationName.Length > 0 && string.CompareOrdinal(name, i, navigationName, 0, navigationName.Length) == 0)");
+        builder.AppendLine("                        {");
+        builder.AppendLine("                            result.Append(navigationName);");
+        builder.AppendLine("                            i += navigationName.Length;");
+        builder.AppendLine("                            kept = true;");
+        builder.AppendLine("                            break;");
+        builder.AppendLine("                        }");
+        builder.AppendLine("                    }");
+        builder.AppendLine();
+        builder.AppendLine("                    if (kept)");
+        builder.AppendLine("                    {");
+        builder.AppendLine("                        continue;");
+        builder.AppendLine("                    }");
+        builder.AppendLine();
         builder.AppendLine("                    var matched = false;");
         builder.AppendLine("                    foreach (var (readOnly, original) in TypeNames)");
         builder.AppendLine("                    {");
