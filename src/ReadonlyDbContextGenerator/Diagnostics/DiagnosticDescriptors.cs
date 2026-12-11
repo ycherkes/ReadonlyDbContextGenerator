@@ -28,6 +28,14 @@ internal static class DiagnosticDescriptors
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor ExternalMemberWithoutSource = new(
+        id: "RDCTX004",
+        title: "Member of an entity from another assembly has no source",
+        messageFormat: "'{0}' is declared in another assembly, so its body is not available to build '{1}'. {2}",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public static readonly DiagnosticDescriptor SkippedExternalDbSet = new(
         id: "RDCTX001",
         title: "Readonly DbContext skipping external DbSet",

@@ -61,7 +61,6 @@ Generated entities keep the nullable reference type annotations of the originals
 
 | Limitation | What to do instead |
 |---|---|
-| Entities must be declared in the same project as the `DbContext`. A domain model in a separate assembly (for example a Clean Architecture `Domain` project) is skipped with `RDCTX001`. | Keep the entities that the readonly context needs in the project that references the generator. Support for entities in another project is planned (stage 4 of [DDD_READINESS_PLAN.md](https://github.com/ycherkes/ReadonlyDbContextGenerator/blob/main/DDD_READINESS_PLAN.md)). |
 | `modelBuilder.ApplyConfigurationsFromAssembly(typeof(MyDbContext).Assembly)` also finds the generated `ReadOnly*Configuration` classes, which live in the same assembly, so the **original** context maps readonly entities and fails to build its model. | Apply configurations explicitly with `modelBuilder.ApplyConfiguration(new OrderConfiguration())`. The readonly context rewrites these calls to the generated `ReadOnly*Configuration` classes. A predicate passed to `ApplyConfigurationsFromAssembly` does not help: the readonly context copies the same call and would then apply the original configurations to its own model. |
 
 ## Domain-driven design models
@@ -74,14 +73,35 @@ Rich domain models are supported in part. The following shapes produce a working
 - domain events kept in a backing field and ignored in the model;
 - generic entity base classes such as `Entity<TId>` and `AggregateRoot<TId>`;
 - encapsulated child collections exposed as `IReadOnlyCollection<T>` or `IReadOnlyList<T>` over a backing field, when the child entity's table name is configured explicitly (`ToTable`);
-- strongly typed ids declared as value types (`readonly record struct OrderId(Guid Value)`) with a value conversion;
-- smart enums (enumeration classes) converted with a static factory such as `OrderStatus.FromValue`;
+- strongly typed ids and smart enums (enumeration classes) stored through a value conversion, whether declared as value types or classes, inline (`HasConversion(...)`) or with a `ValueConverter` class: a converted type is a scalar and keeps its original type in readonly entities;
 - references to other aggregates by id;
 - owned value objects (`OwnsOne`) and complex properties.
 
 Methods are copied to readonly entities only when copied code needs them; behaviour such as `Submit()` is not. A method that assigns properties cannot be copied, because properties are `init`-only in readonly entities; members that depend on one are reported with warning `RDCTX003`.
 
-Not supported yet: TPH hierarchies whose derived types have no `DbSet`, strongly typed ids or smart enums declared as classes and converted with a `ValueConverter` class, and child entities without a `DbSet` that rely on the conventional table name. See [DDD_READINESS_PLAN.md](https://github.com/ycherkes/ReadonlyDbContextGenerator/blob/main/DDD_READINESS_PLAN.md) for the plan.
+Not supported yet: TPH hierarchies whose derived types have no `DbSet`, and child entities without a `DbSet` that rely on the conventional table name. See [DDD_READINESS_PLAN.md](https://github.com/ycherkes/ReadonlyDbContextGenerator/blob/main/DDD_READINESS_PLAN.md) for the plan.
+
+## Entities in another project
+
+Entities may be declared in another project than the `DbContext`, such as a Clean Architecture `Domain` project. The generator has no source for them, so their readonly counterparts are built from the referenced assembly's metadata:
+
+- stored properties keep their accessors (setters become `init`), nullability and EF Core or data-annotation attributes ([Key], [MaxLength], [Owned], ...);
+- encapsulated collections become `IReadOnlyCollection<ReadOnlyX>` over their backing field (`_lines`), and private fields are kept for `HasField` and `Property("_x")`;
+- base classes such as `Entity<TId>` are generated as well, and converted types (ids, smart enums) keep their original type;
+- behaviour is not: method and computed-property bodies exist only as IL. A computed property that the readonly context or a configuration references (for example `Ignore(o => o.Gross)`) gets a getter that throws `NotSupportedException`, reported with warning `RDCTX004`.
+
+Readonly types are `partial`. To give a computed member a body, declare it in your own part of the readonly type, in the generated namespace of the project that owns the `DbContext`:
+
+```csharp
+namespace MyApp.Generated;
+
+public partial class ReadOnlyOrder
+{
+    public decimal Gross => Net * 1.2m;
+}
+```
+
+Members declared there are not generated.
 
 ## Example
 
@@ -141,7 +161,7 @@ public partial class ReadOnlyMyDbContext : DbContext, IReadOnlyMyDbContext
 
 #### ReadOnlyUser
 ```csharp
-public class ReadOnlyUser
+public partial class ReadOnlyUser
 {
     public int Id { get; init; }
     public string Name { get; init; }
@@ -151,7 +171,7 @@ public class ReadOnlyUser
 
 #### ReadOnlyOrder
 ```csharp
-public class ReadOnlyOrder
+public partial class ReadOnlyOrder
 {
     public int Id { get; init; }
     public string Product { get; init; }

@@ -49,7 +49,7 @@ public class CollectionNavigationTests
         var result = GeneratorHarness.RunAndAssertCompiles(source);
 
         Assert.Matches(@"IReadOnlyCollection<ReadOnlyLine>\??\s+Lines", result.GeneratedSource("ReadOnlyOrder.g.cs"));
-        Assert.Contains("public class ReadOnlyLine", result.GeneratedSource("ReadOnlyLine.g.cs"));
+        Assert.Contains("public partial class ReadOnlyLine", result.GeneratedSource("ReadOnlyLine.g.cs"));
     }
 
     [Fact]
@@ -124,7 +124,7 @@ public class CollectionNavigationTests
         var result = GeneratorHarness.RunAndAssertCompiles(source);
 
         Assert.Contains(expected, result.GeneratedSource("ReadOnlyOrder.g.cs"));
-        Assert.Contains("public class ReadOnlyLine", result.GeneratedSource("ReadOnlyLine.g.cs"));
+        Assert.Contains("public partial class ReadOnlyLine", result.GeneratedSource("ReadOnlyLine.g.cs"));
     }
 
     [Fact]
