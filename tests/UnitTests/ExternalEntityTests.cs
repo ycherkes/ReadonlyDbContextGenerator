@@ -39,11 +39,11 @@ public class ExternalEntityTests
         }
         """;
 
-    private static (GeneratorRunResult Result, Compilation Output) Generate(string infrastructure)
+    private static (GeneratorRunResult Result, Compilation Output) Generate(string infrastructure, bool referenceAssembly = false)
     {
         var domain = GeneratorHarness.CreateCompilation("ShopDomain", GeneratorHarness.Parse(Domain));
         using var image = new MemoryStream();
-        var emit = domain.Emit(image);
+        var emit = domain.Emit(image, options: referenceAssembly ? new Microsoft.CodeAnalysis.Emit.EmitOptions(metadataOnly: true, includePrivateMembers: false) : null);
         Assert.True(emit.Success, string.Join(Environment.NewLine, emit.Diagnostics));
 
         var compilation = GeneratorHarness.CreateCompilation("ShopInfrastructure", GeneratorHarness.Parse(infrastructure))
@@ -72,6 +72,19 @@ public class ExternalEntityTests
         }
         {{extra}}
         """;
+
+    [Fact]
+    public void EntitiesFromAReferenceAssemblyAreReported()
+    {
+        // A project reference gives the compiler the reference assembly by default: private setters, backing fields
+        // and private fields are not in it, so stored members cannot be told from computed ones.
+        var (result, _) = Generate(Context(), referenceAssembly: true);
+        var (implementation, _) = Generate(Context());
+
+        var warning = Assert.Single(result.Diagnostics, d => d.Id == "RDCTX008");
+        Assert.Contains("'ShopDomain'", warning.GetMessage());
+        Assert.DoesNotContain(implementation.Diagnostics, d => d.Id == "RDCTX008");
+    }
 
     [Fact]
     public void BuildsTheReadonlyCopyFromMetadata()

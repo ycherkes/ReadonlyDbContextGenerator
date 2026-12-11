@@ -28,6 +28,14 @@ internal static class DiagnosticDescriptors
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor ExternalEntityFromReferenceAssembly = new(
+        id: "RDCTX008",
+        title: "Entities come from a reference assembly",
+        messageFormat: "Entities of '{0}' are read from its reference assembly, which omits private setters, backing fields and private fields, so their readonly counterparts lose stored members. Compile against implementation assemblies with <CompileUsingReferenceAssemblies>false</CompileUsingReferenceAssemblies> (the ReadonlyDbContextGenerator package sets it unless the project sets it) or reference the implementation assembly.",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public static readonly DiagnosticDescriptor ExternalMemberWithoutSource = new(
         id: "RDCTX004",
         title: "Member of an entity from another assembly has no source",
