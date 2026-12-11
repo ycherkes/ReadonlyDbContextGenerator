@@ -38,6 +38,7 @@ internal sealed class ExternalEntityEmitter
     private readonly EntityClassifier _classifier;
     private readonly string _namespace;
     private readonly Dictionary<string, Location> _referencedMembers;
+    private readonly HashSet<IAssemblySymbol> _reportedReferenceAssemblies = new(SymbolEqualityComparer.Default);
 
     public ExternalEntityEmitter(Compilation compilation, IReadOnlyDictionary<ITypeSymbol, string> generatedTypeNames,
         EntityClassifier classifier, string generatedNamespace, IEnumerable<SyntaxNode> contextAndConfigurationSyntax)
@@ -53,8 +54,19 @@ internal sealed class ExternalEntityEmitter
 
     public static bool IsExternal(ITypeSymbol type) => type.DeclaringSyntaxReferences.Length == 0;
 
+    /// <summary>A reference assembly (<c>[assembly: ReferenceAssembly]</c>) has no private members to read.</summary>
+    private static bool IsReferenceAssembly(IAssemblySymbol assembly) =>
+        assembly != null && assembly.GetAttributes().Any(attribute =>
+            attribute.AttributeClass is { Name: "ReferenceAssemblyAttribute" } attributeClass
+            && attributeClass.ContainingNamespace?.ToDisplayString() == "System.Runtime.CompilerServices");
+
     public (string HintName, string Source) Emit(INamedTypeSymbol type, string readonlyName, string hintName, Action<Diagnostic> reportDiagnostic)
     {
+        if (IsReferenceAssembly(type.ContainingAssembly) && _reportedReferenceAssemblies.Add(type.ContainingAssembly))
+        {
+            reportDiagnostic(Diagnostic.Create(DiagnosticDescriptors.ExternalEntityFromReferenceAssembly, Location.None, type.ContainingAssembly.Name));
+        }
+
         var metadataName = GetFullMetadataName(type);
         var view = _allMembersCompilation.Value.GetTypeByMetadataName(metadataName) ?? type;
         var userPart = FindUserPart(readonlyName, type.Arity);
