@@ -36,6 +36,22 @@ internal static class DiagnosticDescriptors
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor StaleModelManifest = new(
+        id: "RDCTX006",
+        title: "EF model manifest is out of date",
+        messageFormat: "The EF model manifest '{0}' is out of date: {1}. It is not used. Regenerate it with 'dotnet ef migrations add' (or ReadonlyModelManifest.Write), or delete it.",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor InvalidModelManifest = new(
+        id: "RDCTX007",
+        title: "EF model manifest cannot be read",
+        messageFormat: "The EF model manifest '{0}' cannot be read: {1}. It is not used. Regenerate it with 'dotnet ef migrations add' (or ReadonlyModelManifest.Write), or delete it.",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public static readonly DiagnosticDescriptor StoreNamesNotRestored = new(
         id: "RDCTX005",
         title: "Conventional store names of readonly entities are not restored",

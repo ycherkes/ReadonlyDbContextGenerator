@@ -1,0 +1,301 @@
+using System.Collections.Immutable;
+using System.Reflection;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Text;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Design;
+using ReadonlyDbContextGenerator.Design;
+
+namespace UnitTests;
+
+/// <summary>
+/// The EF model manifest (<c>{Context}.readonlymodel.json</c>) written by ReadonlyDbContextGenerator.Design from the real
+/// model, and read by the generator as an additional file. The domain is in another assembly, where the generator can
+/// only infer from names: a navigation over a field that EF Core finds only through <c>HasField("items")</c> is invisible
+/// without the manifest.
+/// </summary>
+public class ModelManifestTests
+{
+    private const string Domain = """
+        using System;
+        using System.Collections.Generic;
+
+        namespace Shop.Domain
+        {
+            public abstract class Entity
+            {
+                public int Id { get; protected set; }
+            }
+
+            public sealed class CustomerId
+            {
+                public CustomerId(Guid value) { Value = value; }
+                public Guid Value { get; }
+            }
+
+            public class OrderLine : Entity
+            {
+                private OrderLine() { }
+                public OrderLine(string sku) { Sku = sku; }
+                public string Sku { get; private set; } = "";
+            }
+
+            public class Order : Entity
+            {
+                private readonly List<OrderLine> items = new();
+                private Order() { }
+                public Order(string number) { Number = number; }
+                public string Number { get; private set; } = "";
+                public IReadOnlyCollection<OrderLine> Lines => items;
+                public void Add(string sku) => items.Add(new OrderLine(sku));
+            }
+
+            public class Customer
+            {
+                private Customer() { }
+                public CustomerId Id { get; private set; } = null!;
+            }
+
+            public class Shipment : Entity
+            {
+                public string Carrier { get; private set; } = "";
+            }
+        }
+        """;
+
+    private const string Infrastructure = """
+        using Microsoft.EntityFrameworkCore;
+        using Shop.Domain;
+
+        namespace Shop.Infrastructure
+        {
+            public class ShopContext : DbContext
+            {
+                public static System.Data.Common.DbConnection Connection = null!;
+                protected override void OnConfiguring(DbContextOptionsBuilder ob) => ob.UseSqlite(Connection);
+                public DbSet<Order> Orders { get; set; } = null!;
+                protected override void OnModelCreating(ModelBuilder b)
+                {
+                    b.Entity<Order>().HasMany(o => o.Lines).WithOne().HasForeignKey("OrderId");
+                    b.Entity<Order>().Navigation(o => o.Lines).HasField("items");
+                }
+            }
+
+            public static class Seed
+            {
+                public static void Run(ShopContext context)
+                {
+                    context.Database.EnsureCreated();
+                    var order = new Order("A-1");
+                    order.Add("X");
+                    order.Add("Y");
+                    context.Add(order);
+                    context.SaveChanges();
+                }
+            }
+        }
+        """;
+
+    private static readonly Lazy<byte[]> DomainImage = new(() => Emit(GeneratorHarness.CreateCompilation("ManifestShopDomain", GeneratorHarness.Parse(Domain))));
+
+    [Fact]
+    public void ManifestFromTheRealModelLetsTheGeneratorMapANavigationOverAFieldConfiguredWithHasField()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        var domain = LoadDomain();
+
+        // Write side: the original context, without the generator, builds the real model and writes data.
+        var original = Assembly.Load(Emit(InfrastructureCompilation("ManifestShopModel")));
+        var contextType = original.GetType("Shop.Infrastructure.ShopContext", throwOnError: true)!;
+        contextType.GetField("Connection")!.SetValue(null, connection);
+        string manifest;
+        using (var context = (DbContext)Activator.CreateInstance(contextType)!)
+        {
+            original.GetType("Shop.Infrastructure.Seed", throwOnError: true)!.GetMethod("Run")!.Invoke(null, [context]);
+            manifest = ReadonlyModelManifest.ToJson(ReadonlyModelManifest.GetDesignTimeModel(context), contextType);
+        }
+
+        Assert.Contains("\"clrType\": \"Shop.Domain.Order\"", manifest);
+        Assert.Contains("\"field\": \"items\"", manifest);
+        Assert.Contains("\"declaringType\": \"Shop.Domain.Entity\"", manifest);
+        Assert.Contains("\"field\": \"<Id>k__BackingField\"", manifest);
+
+        // Read side: the generator reads the manifest.
+        var (result, output) = Generate(Infrastructure, "ManifestShopInfrastructure", ("ShopContext.readonlymodel.json", manifest));
+        Assert.DoesNotContain(result.Diagnostics, d => d.Id is "RDCTX006" or "RDCTX007");
+        Assert.Contains("Lines => items;", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+        Assert.DoesNotContain(result.Diagnostics, d => d.Id == "RDCTX004");
+
+        var probe = GeneratorHarness.Parse("""
+            using System.Linq;
+            using Microsoft.EntityFrameworkCore;
+            using Shop.Infrastructure;
+            using Shop.Generated;
+
+            public static class Probe
+            {
+                public static string Read(System.Data.Common.DbConnection connection)
+                {
+                    ReadOnlyShopContext.Connection = connection;
+                    using var context = new ReadOnlyShopContext();
+                    return string.Join(",", context.Orders.Include(o => o.Lines).AsEnumerable().SelectMany(o => o.Lines.Select(l => o.Number + ":" + l.Sku)).OrderBy(x => x));
+                }
+            }
+            """);
+        var readSide = Assembly.Load(Emit(output.AddSyntaxTrees(probe)));
+        var read = readSide.GetType("Probe", throwOnError: true)!.GetMethod("Read")!.Invoke(null, [connection]);
+
+        Assert.Equal("A-1:X,A-1:Y", read);
+        GC.KeepAlive(domain);
+    }
+
+    [Fact]
+    public void WithoutAManifestANavigationOverAnUnconventionalFieldLooksComputed()
+    {
+        var (result, _) = Generate(Infrastructure, "NoManifest");
+
+        // The context references Lines, so it is kept with a throwing getter (RDCTX004) instead of the field.
+        Assert.Contains("Lines => throw new global::System.NotSupportedException(", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+        Assert.Contains(result.Diagnostics, d => d.Id == "RDCTX004");
+    }
+
+    [Fact]
+    public void StaleManifestIsReportedAndNotUsed()
+    {
+        var manifest = Manifest("""{ "name": "Lines", "kind": "navigation", "field": "lines", "clrType": "System.Collections.Generic.IReadOnlyCollection`1" }""");
+
+        var (result, _) = Generate(Infrastructure, "StaleManifest", ("ShopContext.readonlymodel.json", manifest));
+
+        var warning = Assert.Single(result.Diagnostics, d => d.Id == "RDCTX006");
+        Assert.Contains("field 'Shop.Domain.Order.lines' does not exist", warning.GetMessage());
+        Assert.EndsWith("ShopContext.readonlymodel.json", warning.Location.GetLineSpan().Path);
+        Assert.Contains("Lines => throw new global::System.NotSupportedException(", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+    }
+
+    [Fact]
+    public void ManifestOfAnotherContextIsReported()
+    {
+        var manifest = Manifest("", context: "Shop.Infrastructure.OtherContext");
+
+        var (result, _) = Generate(Infrastructure, "OtherContextManifest", ("OtherContext.readonlymodel.json", manifest));
+
+        Assert.Contains("'Shop.Infrastructure.OtherContext' is not a DbContext of this project",
+            Assert.Single(result.Diagnostics, d => d.Id == "RDCTX006").GetMessage());
+    }
+
+    [Theory]
+    [InlineData("{ \"formatVersion\": 1, \"context\": ", "invalid JSON at line 1")]
+    [InlineData("{ \"formatVersion\": 2, \"context\": \"Shop.Infrastructure.ShopContext\", \"entityTypes\": [] }", "format version 2 is not supported")]
+    public void UnreadableManifestIsReported(string manifest, string expected)
+    {
+        var (result, _) = Generate(Infrastructure, "UnreadableManifest", ("ShopContext.readonlymodel.json", manifest));
+
+        Assert.Contains(expected, Assert.Single(result.Diagnostics, d => d.Id == "RDCTX007").GetMessage());
+    }
+
+    [Fact]
+    public void ManifestKnowsConvertedTypesAndEntityTypesTheCodeDoesNotShow()
+    {
+        // Customer.Id is converted and Shipment is an entity type by configuration this project does not contain
+        // (a base context or a convention in another assembly).
+        var infrastructure = """
+            using Microsoft.EntityFrameworkCore;
+            using Shop.Domain;
+
+            namespace Shop.Infrastructure
+            {
+                public class ShopContext : DbContext
+                {
+                    public DbSet<Order> Orders { get; set; } = null!;
+                    public DbSet<Customer> Customers { get; set; } = null!;
+                }
+            }
+            """;
+        var manifest = """
+            {
+              "formatVersion": 1,
+              "context": "Shop.Infrastructure.ShopContext",
+              "entityTypes": [
+                { "clrType": "Shop.Domain.Customer", "members": [ { "name": "Id", "kind": "property", "field": "<Id>k__BackingField", "clrType": "Shop.Domain.CustomerId", "converted": true } ] },
+                { "clrType": "Shop.Domain.Shipment", "members": [ { "name": "Carrier", "kind": "property", "field": "<Carrier>k__BackingField", "clrType": "System.String" } ] }
+              ]
+            }
+            """;
+
+        var (withoutManifest, _) = Generate(infrastructure, "ConvertedWithoutManifest");
+        var (withManifest, _) = Generate(infrastructure, "ConvertedWithManifest", ("ShopContext.readonlymodel.json", manifest));
+
+        Assert.Contains(withoutManifest.GeneratedSources, s => s.HintName == "ReadOnlyCustomerId.g.cs");
+        Assert.DoesNotContain(withManifest.GeneratedSources, s => s.HintName == "ReadOnlyCustomerId.g.cs");
+        Assert.Contains("public global::Shop.Domain.CustomerId Id { get; private init; }", withManifest.GeneratedSource("ReadOnlyCustomer.g.cs"));
+        Assert.DoesNotContain(withoutManifest.GeneratedSources, s => s.HintName == "ReadOnlyShipment.g.cs");
+        Assert.Contains(withManifest.GeneratedSources, s => s.HintName == "ReadOnlyShipment.g.cs");
+    }
+
+    [Fact]
+    public void DesignTimeServicesAreRegisteredWhenTheDesignPackageIsReferenced()
+    {
+        var source = "namespace App { public class AppContext : Microsoft.EntityFrameworkCore.DbContext { } }";
+        // The harness references every assembly of the test host, ReadonlyDbContextGenerator.Design included.
+        var withDesign = GeneratorHarness.CreateCompilation("WithDesign", GeneratorHarness.Parse(source));
+        var designReference = Assert.Single(withDesign.References, r => r.Display?.EndsWith("ReadonlyDbContextGenerator.Design.dll", StringComparison.OrdinalIgnoreCase) == true);
+
+        var result = GeneratorHarness.CreateDriver().RunGeneratorsAndUpdateCompilation(withDesign, out var output, out _).GetRunResult().Results.Single();
+        var withoutDesign = GeneratorHarness.CreateDriver()
+            .RunGenerators(withDesign.RemoveReferences(designReference)).GetRunResult().Results.Single();
+
+        Assert.Contains("DesignTimeServicesReference(\"ReadonlyDbContextGenerator.Design.ReadonlyModelDesignTimeServices, ReadonlyDbContextGenerator.Design\")",
+            result.GeneratedSource("ReadonlyDbContextGenerator.DesignTimeServices.g.cs"));
+        Assert.Empty(output.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        Assert.DoesNotContain(withoutDesign.GeneratedSources, s => s.HintName == "ReadonlyDbContextGenerator.DesignTimeServices.g.cs");
+
+        // This test project references the Design project, so its own assembly carries the attribute.
+        var attribute = Assert.Single(typeof(ModelManifestTests).Assembly.GetCustomAttributes<DesignTimeServicesReferenceAttribute>());
+        Assert.Equal(typeof(ReadonlyModelDesignTimeServices).AssemblyQualifiedName!.Split(',')[0] + ", ReadonlyDbContextGenerator.Design", attribute.TypeName);
+    }
+
+    private static string Manifest(string orderMembers, string context = "Shop.Infrastructure.ShopContext") => $$"""
+        {
+          "formatVersion": 1,
+          "context": "{{context}}",
+          "entityTypes": [ { "clrType": "Shop.Domain.Order", "members": [ {{orderMembers}} ] } ]
+        }
+        """;
+
+    private static Assembly LoadDomain()
+    {
+        var domain = Assembly.Load(DomainImage.Value);
+        AppDomain.CurrentDomain.AssemblyResolve += (_, args) => args.Name == domain.FullName ? domain : null;
+        return domain;
+    }
+
+    private static Compilation InfrastructureCompilation(string assemblyName, string source = Infrastructure) =>
+        GeneratorHarness.CreateCompilation(assemblyName, GeneratorHarness.Parse(source))
+            .AddReferences(MetadataReference.CreateFromImage(DomainImage.Value));
+
+    private static (GeneratorRunResult Result, Compilation Output) Generate(string infrastructure, string assemblyName, params (string Path, string Text)[] manifests)
+    {
+        var driver = GeneratorHarness.CreateDriver()
+            .AddAdditionalTexts(manifests.Select(m => (AdditionalText)new InMemoryAdditionalText(Path.Combine("C:", "src", m.Path), m.Text)).ToImmutableArray())
+            .RunGeneratorsAndUpdateCompilation(InfrastructureCompilation(assemblyName, infrastructure), out var output, out _);
+        var errors = output.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
+        Assert.True(errors.Count == 0, string.Join(Environment.NewLine, errors));
+        return (driver.GetRunResult().Results.Single(), output);
+    }
+
+    private static byte[] Emit(Compilation compilation)
+    {
+        using var stream = new MemoryStream();
+        var result = compilation.Emit(stream);
+        Assert.True(result.Success, string.Join(Environment.NewLine, result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)));
+        return stream.ToArray();
+    }
+
+    private sealed class InMemoryAdditionalText(string path, string text) : AdditionalText
+    {
+        public override string Path { get; } = path;
+        public override SourceText GetText(CancellationToken cancellationToken = default) => SourceText.From(text);
+    }
+}

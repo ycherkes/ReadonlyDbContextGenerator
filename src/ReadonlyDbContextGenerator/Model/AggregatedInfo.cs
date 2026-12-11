@@ -7,10 +7,14 @@ internal class AggregatedInfo(
     ImmutableArray<DbContextInfo> dbContexts,
     ImmutableArray<EntityConfigInfo> configurations,
     ImmutableArray<EntityInfo> entities,
-    Compilation compilation)
+    Compilation compilation,
+    ImmutableArray<ModelManifest> manifests = default)
 {
     public ImmutableArray<DbContextInfo> DbContexts { get; set; } = dbContexts;
     public ImmutableArray<EntityInfo> Entities { get; } = entities;
     public ImmutableArray<EntityConfigInfo> Configurations { get; set; } = configurations;
     public Compilation Compilation { get; } = compilation;
+
+    /// <summary>EF model manifests (<c>*.readonlymodel.json</c> additional files), not validated yet.</summary>
+    public ImmutableArray<ModelManifest> Manifests { get; } = manifests.IsDefault ? ImmutableArray<ModelManifest>.Empty : manifests;
 }

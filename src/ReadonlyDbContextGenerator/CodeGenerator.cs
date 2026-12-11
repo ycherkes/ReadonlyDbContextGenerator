@@ -28,11 +28,19 @@ internal static class CodeGenerator
             .SelectMany(dbContext => dbContext.TypeSymbol.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax()))
             .Concat(info.Configurations.Select(config => (SyntaxNode)config.SyntaxNode))
             .ToList();
-        var classifier = EntityClassifier.Create(info.Entities, contextAndConfigurationSyntax, info.Compilation);
+        var manifests = ModelManifestSet.Create(info.Manifests, info.Compilation,
+            info.DbContexts.Select(dbContext => dbContext.TypeSymbol).ToList(), context.ReportDiagnostic);
+        var classifier = EntityClassifier.Create(info.Entities, contextAndConfigurationSyntax, info.Compilation, manifests);
 
         // Entity types that only the Fluent API names (derived TPH types in HasValue<T>, HasOne<T>().WithMany()
         // targets, ...) are entities too, even without a DbSet or a navigation pointing at them.
+        // A model manifest lists every entity type of the model.
+        var manifestEntityTypes = manifests.EntityTypeNames
+            .Select(name => info.Compilation.GetTypeByMetadataName(name))
+            .Where(type => type is { TypeKind: TypeKind.Class } && (SyntaxHelper.FindEntityClassOrInterface(type) != null || EntityClassifier.IsExternalClass(type)) && !classifier.IsConverted(type));
         var configuredEntities = classifier.FindConfiguredEntityTypes(contextAndConfigurationSyntax, info.Compilation)
+            .Concat(manifestEntityTypes)
+            .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
             .Where(type => !info.Entities.Any(entity => SymbolEqualityComparer.Default.Equals(entity.Type.OriginalDefinition, type)))
             .Select(type => new EntityInfo
             {
@@ -44,7 +52,7 @@ internal static class CodeGenerator
         if (configuredEntities.Count > 0)
         {
             info = new AggregatedInfo(info.DbContexts, info.Configurations, info.Entities.AddRange(configuredEntities), info.Compilation);
-            classifier = EntityClassifier.Create(info.Entities, contextAndConfigurationSyntax, info.Compilation);
+            classifier = EntityClassifier.Create(info.Entities, contextAndConfigurationSyntax, info.Compilation, manifests);
         }
 
         var commonNamespace = GetCommonRootNamespace(info);
@@ -95,7 +103,7 @@ internal static class CodeGenerator
         GenerateReadOnlyEntities(output, info, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier);
 
         // Entities from other assemblies have no source: their readonly counterparts are built from metadata.
-        var externalEmitter = new ExternalEntityEmitter(info.Compilation, generatedTypeNames, classifier, commonNamespace, contextAndConfigurationSyntax);
+        var externalEmitter = new ExternalEntityEmitter(info.Compilation, generatedTypeNames, classifier, commonNamespace, contextAndConfigurationSyntax, manifests);
         foreach (var externalType in entityTypes.OfType<INamedTypeSymbol>().Where(ExternalEntityEmitter.IsExternal))
         {
             output.TryAdd(EntityItem(externalType), Location.None, () =>
@@ -166,14 +174,15 @@ internal static class CodeGenerator
             sources.Add(($"{readonlyDbContextName}.{i + 1}.g.cs", partCode.NormalizeWhitespace(eol: Environment.NewLine).ToFullString()));
         }
 
+
+        var readOnlyInterfaceCode = GenerateReadOnlyDbContextInterface(readonlyDbContextName, dbContext, info.Compilation, commonNamespace, queryableSets);
+        sources.Add(($"I{readonlyDbContextName}.g.cs", readOnlyInterfaceCode));
+
         if (storeNames != null)
         {
             var dbSetNames = dbContext.Entities.Where(entity => !string.IsNullOrEmpty(entity.DbSetProperty)).Select(entity => entity.DbSetProperty);
             sources.Add(($"{readonlyDbContextName}.StoreNames.g.cs", storeNames.Emit(commonNamespace, readonlyDbContextName, dbContext.TypeSymbol, dbSetNames)));
         }
-
-        var readOnlyInterfaceCode = GenerateReadOnlyDbContextInterface(readonlyDbContextName, dbContext, info.Compilation, commonNamespace, queryableSets);
-        sources.Add(($"I{readonlyDbContextName}.g.cs", readOnlyInterfaceCode));
 
         return sources;
     }

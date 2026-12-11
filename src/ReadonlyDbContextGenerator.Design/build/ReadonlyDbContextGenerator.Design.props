@@ -1,0 +1,6 @@
+<Project>
+  <!-- ReadonlyDbContextGenerator reads the EF model manifests written by dotnet ef migrations add and remove. -->
+  <ItemGroup>
+    <AdditionalFiles Include="$(MSBuildProjectDirectory)\**\*.readonlymodel.json" Exclude="$(MSBuildProjectDirectory)\bin\**;$(MSBuildProjectDirectory)\obj\**" />
+  </ItemGroup>
+</Project>

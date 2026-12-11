@@ -19,11 +19,14 @@ jobs:
       - run: dotnet build ReadonlyDbContextGenerator.sln --configuration Release --nologo
       - run: dotnet test ReadonlyDbContextGenerator.sln --configuration Release --no-build --nologo
       - run: dotnet pack src/ReadonlyDbContextGenerator/ReadonlyDbContextGenerator.csproj --configuration Release --no-build --no-restore --nologo
+      - run: dotnet pack src/ReadonlyDbContextGenerator.Design/ReadonlyDbContextGenerator.Design.csproj --configuration Release --no-build --no-restore --nologo
       - name: Upload NuGet package
         if: matrix.os == 'ubuntu-latest'
         uses: actions/upload-artifact@v4
         with:
           name: ReadonlyDbContextGenerator
-          path: src/ReadonlyDbContextGenerator/bin/Release/*.nupkg
+          path: |
+            src/ReadonlyDbContextGenerator/bin/Release/*.nupkg
+            src/ReadonlyDbContextGenerator.Design/bin/Release/*.nupkg
           if-no-files-found: error
           retention-days: 14

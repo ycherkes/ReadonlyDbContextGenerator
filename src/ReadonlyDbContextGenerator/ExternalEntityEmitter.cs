@@ -38,10 +38,13 @@ internal sealed class ExternalEntityEmitter
     private readonly EntityClassifier _classifier;
     private readonly string _namespace;
     private readonly Dictionary<string, Location> _referencedMembers;
+    private readonly ModelManifestSet _manifests;
 
     public ExternalEntityEmitter(Compilation compilation, IReadOnlyDictionary<ITypeSymbol, string> generatedTypeNames,
-        EntityClassifier classifier, string generatedNamespace, IEnumerable<SyntaxNode> contextAndConfigurationSyntax)
+        EntityClassifier classifier, string generatedNamespace, IEnumerable<SyntaxNode> contextAndConfigurationSyntax,
+        ModelManifestSet manifests = null)
     {
+        _manifests = manifests ?? ModelManifestSet.Empty;
         _compilation = compilation;
         _allMembersCompilation = new Lazy<Compilation>(() =>
             compilation.WithOptions(compilation.Options.WithMetadataImportOptions(MetadataImportOptions.All)));
@@ -127,8 +130,12 @@ internal sealed class ExternalEntityEmitter
             return $"{accessibility} {propertyType} {name} {accessors}";
         }
 
-        // A property over a field EF Core finds by convention (_lines, _Lines, m_lines, m_Lines, lines).
-        var backingField = BackingFieldCandidates(property.Name).Select(candidate => fields.FirstOrDefault(f => f.Name == candidate)).FirstOrDefault(f => f != null);
+        // A property over the field a model manifest names (HasField("items")), or over a field EF Core finds by
+        // convention (_lines, _Lines, m_lines, m_Lines, lines).
+        var backingField = _manifests.FieldOf(type, property.Name) is { } manifestField
+            ? fields.FirstOrDefault(f => f.Name == manifestField)
+            : null;
+        backingField ??= BackingFieldCandidates(property.Name).Select(candidate => fields.FirstOrDefault(f => f.Name == candidate)).FirstOrDefault(f => f != null);
         if (backingField != null)
         {
             if (isCollectionNavigation)
