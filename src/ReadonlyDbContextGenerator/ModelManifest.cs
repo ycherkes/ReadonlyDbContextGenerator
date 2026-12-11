@@ -10,7 +10,7 @@ using System.Text;
 namespace ReadonlyDbContextGenerator;
 
 /// <summary>
-/// An EF Core model manifest (<c>{Context}.readonlymodel.json</c>, written by ReadonlyDbContextGenerator.Design from the
+/// An EF Core model manifest (<c>{Namespace}.{Context}.readonlymodel.json</c>, written by ReadonlyDbContextGenerator.Design from the
 /// real model): which members EF Core maps for each CLR type, the fields it uses for them, and which properties are
 /// stored through a value conversion. It replaces inference from names where the generator has to guess (entities from
 /// another assembly, converted types); without a manifest the generator works as before.
@@ -369,6 +369,7 @@ internal sealed class ModelManifestSet
     {
         var valid = new List<ModelManifest>();
         var members = new Dictionary<(string, string), ManifestMember>();
+        var conflicts = new HashSet<(string, string)>();
         var contextNames = new HashSet<string>(contexts.Select(ExternalEntityEmitter.GetFullMetadataName), StringComparer.Ordinal);
 
         foreach (var manifest in manifests.OrderBy(manifest => manifest.Path, StringComparer.Ordinal))
@@ -390,7 +391,24 @@ internal sealed class ModelManifestSet
             valid.Add(manifest);
             foreach (var member in manifest.EntityTypes.SelectMany(entityType => entityType.Members))
             {
-                members[(member.DeclaringType, member.Name)] = member;
+                var key = (member.DeclaringType, member.Name);
+                if (conflicts.Contains(key))
+                {
+                    continue;
+                }
+
+                // Readonly entities are shared by all contexts, so a member has one field. Contexts that map it to
+                // different fields cannot both be served: the member falls back to the conventions.
+                if (members.TryGetValue(key, out var other) && other.Field != member.Field)
+                {
+                    conflicts.Add(key);
+                    members.Remove(key);
+                    reportDiagnostic(Diagnostic.Create(DiagnosticDescriptors.ConflictingModelManifests, location,
+                        $"{member.DeclaringType}.{member.Name}", other.Field ?? "no field", member.Field ?? "no field"));
+                    continue;
+                }
+
+                members[key] = member;
             }
         }
 
@@ -406,6 +424,14 @@ internal sealed class ModelManifestSet
     /// <summary>The field EF Core uses for a member of a type, or null when the manifest does not name one.</summary>
     public string FieldOf(ITypeSymbol declaringType, string memberName) =>
         _members.TryGetValue((ExternalEntityEmitter.GetFullMetadataName(declaringType.OriginalDefinition), memberName), out var member) ? member.Field : null;
+
+    private static IEnumerable<INamedTypeSymbol> SelfAndBaseTypes(INamedTypeSymbol type)
+    {
+        for (var current = type; current != null; current = current.BaseType)
+        {
+            yield return current;
+        }
+    }
 
     private static string FindStaleEntry(ModelManifest manifest, Compilation compilation, HashSet<string> contextNames)
     {
@@ -435,9 +461,10 @@ internal sealed class ModelManifestSet
                     return $"property '{member.DeclaringType}.{member.Name}' does not exist";
                 }
 
-                // Compiler-generated backing fields (<Name>k__BackingField) of source types are not members.
+                // Compiler-generated backing fields (<Name>k__BackingField) of source types are not members. A field may
+                // be declared by a base type of the member's type.
                 if (member.Field != null && !member.Field.StartsWith("<", StringComparison.Ordinal)
-                    && !declaringType.GetMembers(member.Field).Any(symbol => symbol is IFieldSymbol))
+                    && !SelfAndBaseTypes(declaringType).Any(type => type.GetMembers(member.Field).Any(symbol => symbol is IFieldSymbol)))
                 {
                     return $"field '{member.DeclaringType}.{member.Field}' does not exist";
                 }

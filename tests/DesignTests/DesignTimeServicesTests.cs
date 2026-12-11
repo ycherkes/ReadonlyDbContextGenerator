@@ -61,7 +61,7 @@ public class DesignTimeServicesTests
             var files = scaffolder.Save(projectDir, migration, Path.Combine(projectDir, "Migrations"));
 
             Assert.True(File.Exists(files.MigrationFile));
-            var manifest = File.ReadAllText(Path.Combine(projectDir, "DesignContext.readonlymodel.json"));
+            var manifest = File.ReadAllText(Path.Combine(projectDir, "DesignTests.DesignContext.readonlymodel.json"));
             Assert.Contains("\"context\": \"DesignTests.DesignContext\"", manifest);
             Assert.Contains("\"clrType\": \"DesignTests.Tag\"", manifest);
             Assert.Contains("\"field\": \"tags\"", manifest);

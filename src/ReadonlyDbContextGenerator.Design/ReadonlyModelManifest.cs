@@ -10,7 +10,7 @@ namespace ReadonlyDbContextGenerator.Design;
 
 /// <summary>
 /// The EF Core model manifest that ReadonlyDbContextGenerator reads as an additional file
-/// (<c>{Context}.readonlymodel.json</c>). It lists what the model maps for each CLR type: properties, navigations,
+/// (<c>{Namespace}.{Context}.readonlymodel.json</c>). It lists what the model maps for each CLR type: properties, navigations,
 /// complex properties, the fields EF Core uses for them, and which properties are stored through a value conversion.
 /// The generator then classifies members exactly instead of inferring it from names (entities from another assembly,
 /// converted types). It is written by <c>dotnet ef migrations add</c> and <c>remove</c>
@@ -21,8 +21,16 @@ public static class ReadonlyModelManifest
     /// <summary>The version of the manifest format. The generator reports manifests of other versions.</summary>
     public const int FormatVersion = 1;
 
-    /// <summary>The file name of the manifest of a context: <c>{ContextName}.readonlymodel.json</c>.</summary>
-    public static string GetFileName(Type contextType) => $"{contextType.Name}.readonlymodel.json";
+    /// <summary>
+    /// The file name of the manifest of a context: <c>{Namespace}.{ContextName}.readonlymodel.json</c>, so contexts with the
+    /// same name in different namespaces of one project do not share a file.
+    /// </summary>
+    public static string GetFileName(Type contextType)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var name = string.Concat((contextType.FullName ?? contextType.Name).Select(c => Array.IndexOf(invalid, c) >= 0 ? '_' : c));
+        return $"{name}.readonlymodel.json";
+    }
 
     /// <summary>Writes the manifest of <paramref name="context"/> to <paramref name="directory"/> and returns its path.</summary>
     public static string Write(DbContext context, string directory)

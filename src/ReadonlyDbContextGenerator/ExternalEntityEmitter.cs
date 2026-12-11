@@ -145,7 +145,7 @@ internal sealed class ExternalEntityEmitter
         // A property over the field a model manifest names (HasField("items")), or over a field EF Core finds by
         // convention (_lines, _Lines, m_lines, m_Lines, lines).
         var backingField = _manifests.FieldOf(type, property.Name) is { } manifestField
-            ? fields.FirstOrDefault(f => f.Name == manifestField)
+            ? fields.FirstOrDefault(f => f.Name == manifestField) ?? FindInheritedField(type, manifestField)
             : null;
         backingField ??= BackingFieldCandidates(property.Name).Select(candidate => fields.FirstOrDefault(f => f.Name == candidate)).FirstOrDefault(f => f != null);
         if (backingField != null)
@@ -176,6 +176,24 @@ internal sealed class ExternalEntityEmitter
                 $"{type.ToDisplayString()}.{property.Name}", readonlyName,
                 $"Its getter in '{readonlyName}' throws NotSupportedException; declare the property in a partial '{readonlyName}' in this project to give it a body."));
             return $"{accessibility} {propertyType} {name} => throw new global::System.NotSupportedException(\"'{type.Name}.{property.Name}' is computed in another assembly; declare it in a partial {readonlyName} to give it a body (see warning RDCTX004).\");";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// A field that a base type declares and the readonly counterpart of that base type keeps: a base type that is
+    /// generated as well, and a field the derived type can access.
+    /// </summary>
+    private IFieldSymbol FindInheritedField(INamedTypeSymbol type, string name)
+    {
+        for (var baseType = type.BaseType; baseType != null && TryGetReadonlyName(baseType, out _); baseType = baseType.BaseType)
+        {
+            var view = _allMembersCompilation.Value.GetTypeByMetadataName(GetFullMetadataName(baseType.OriginalDefinition)) ?? baseType;
+            if (view.GetMembers(name).OfType<IFieldSymbol>().FirstOrDefault() is { } field)
+            {
+                return field.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Private ? null : field;
+            }
         }
 
         return null;

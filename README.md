@@ -121,15 +121,15 @@ dotnet add package ReadonlyDbContextGenerator.Design
 dotnet ef migrations add AddOrders
 ```
 
-Every `dotnet ef migrations add` and `remove` then also writes `{Context}.readonlymodel.json` to the project directory of the context. Commit it with the migration. The manifest lists, for every entity type, the properties, navigations and complex properties EF Core maps, the fields it uses for them (`HasField("items")`) and which properties are stored through a value conversion. The generator reads it as an additional file (the package adds `*.readonlymodel.json` to `AdditionalFiles`) and uses it for:
+Every `dotnet ef migrations add` and `remove` then also writes `{Namespace}.{Context}.readonlymodel.json` to the project directory of the context. Commit it with the migration. The manifest lists, for every entity type, the properties, navigations and complex properties EF Core maps, the fields it uses for them (`HasField("items")`) and which properties are stored through a value conversion. The generator reads it as an additional file (the package adds `*.readonlymodel.json` to `AdditionalFiles`) and uses it for:
 
 - the fields behind properties of entities from other assemblies, also when their names do not follow EF Core conventions;
 - types stored through a value conversion configured where the generator does not look (a base context, a convention in another assembly);
 - entity types the code does not name.
 
-The package registers its design-time services through `[assembly: DesignTimeServicesReference]`, which the generator adds to the project that references it. To write a manifest yourself, for example in a test, call `ReadonlyModelManifest.Write(context, projectDirectory)`; without the package, add the file with `<AdditionalFiles Include="ShopContext.readonlymodel.json" />`.
+The package registers its design-time services through `[assembly: DesignTimeServicesReference]`, which the generator adds to the project that references it. To write a manifest yourself, for example in a test, call `ReadonlyModelManifest.Write(context, projectDirectory)`; without the package, add the file with `<AdditionalFiles Include="Shop.Infrastructure.ShopContext.readonlymodel.json" />`.
 
-A manifest that names types, members or fields that no longer exist is not used and reported with warning `RDCTX006`; one that cannot be read, with `RDCTX007`. Regenerate it, or delete it. Without a manifest the generator works as before.
+A manifest that names types, members or fields that no longer exist is not used and reported with warning `RDCTX006`; one that cannot be read, with `RDCTX007`. Readonly entities are shared by all contexts of a project, so when manifests of two contexts map a member to different fields, warning `RDCTX009` reports it and the field is inferred from naming conventions. Regenerate it, or delete it. Without a manifest the generator works as before.
 
 ## Example
 

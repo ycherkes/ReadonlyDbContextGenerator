@@ -51,6 +51,20 @@ public class ModelManifestTests
                 public void Add(string sku) => items.Add(new OrderLine(sku));
             }
 
+            public abstract class LineOwner : Entity
+            {
+                protected readonly List<OrderLine> lineItems = new();
+                public void Add(string sku) => lineItems.Add(new OrderLine(sku));
+            }
+
+            public class Basket : LineOwner
+            {
+                private Basket() { }
+                public Basket(string owner) { Owner = owner; }
+                public string Owner { get; private set; } = "";
+                public IReadOnlyCollection<OrderLine> Lines => lineItems;
+            }
+
             public class Customer
             {
                 private Customer() { }
@@ -75,10 +89,13 @@ public class ModelManifestTests
                 public static System.Data.Common.DbConnection Connection = null!;
                 protected override void OnConfiguring(DbContextOptionsBuilder ob) => ob.UseSqlite(Connection);
                 public DbSet<Order> Orders { get; set; } = null!;
+                public DbSet<Basket> Baskets { get; set; } = null!;
                 protected override void OnModelCreating(ModelBuilder b)
                 {
                     b.Entity<Order>().HasMany(o => o.Lines).WithOne().HasForeignKey("OrderId");
                     b.Entity<Order>().Navigation(o => o.Lines).HasField("items");
+                    b.Entity<Basket>().HasMany(o => o.Lines).WithOne().HasForeignKey("BasketId");
+                    b.Entity<Basket>().Navigation(o => o.Lines).HasField("lineItems");
                 }
             }
 
@@ -91,6 +108,9 @@ public class ModelManifestTests
                     order.Add("X");
                     order.Add("Y");
                     context.Add(order);
+                    var basket = new Basket("ann");
+                    basket.Add("Z");
+                    context.Add(basket);
                     context.SaveChanges();
                 }
             }
@@ -126,6 +146,7 @@ public class ModelManifestTests
         var (result, output) = Generate(Infrastructure, "ManifestShopInfrastructure", ("ShopContext.readonlymodel.json", manifest));
         Assert.DoesNotContain(result.Diagnostics, d => d.Id is "RDCTX006" or "RDCTX007");
         Assert.Contains("Lines => items;", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+        Assert.Contains("Lines => lineItems;", result.GeneratedSource("ReadOnlyBasket.g.cs"));
         Assert.DoesNotContain(result.Diagnostics, d => d.Id == "RDCTX004");
 
         var probe = GeneratorHarness.Parse("""
@@ -140,14 +161,15 @@ public class ModelManifestTests
                 {
                     ReadOnlyShopContext.Connection = connection;
                     using var context = new ReadOnlyShopContext();
-                    return string.Join(",", context.Orders.Include(o => o.Lines).AsEnumerable().SelectMany(o => o.Lines.Select(l => o.Number + ":" + l.Sku)).OrderBy(x => x));
+                    return string.Join(",", context.Orders.Include(o => o.Lines).AsEnumerable().SelectMany(o => o.Lines.Select(l => o.Number + ":" + l.Sku))
+                        .Concat(context.Baskets.Include(b => b.Lines).AsEnumerable().SelectMany(b => b.Lines.Select(l => b.Owner + ":" + l.Sku))).OrderBy(x => x));
                 }
             }
             """);
         var readSide = Assembly.Load(Emit(output.AddSyntaxTrees(probe)));
         var read = readSide.GetType("Probe", throwOnError: true)!.GetMethod("Read")!.Invoke(null, [connection]);
 
-        Assert.Equal("A-1:X,A-1:Y", read);
+        Assert.Equal("A-1:X,A-1:Y,ann:Z", read);
         GC.KeepAlive(domain);
     }
 
@@ -172,6 +194,40 @@ public class ModelManifestTests
         Assert.Contains("field 'Shop.Domain.Order.lines' does not exist", warning.GetMessage());
         Assert.EndsWith("ShopContext.readonlymodel.json", warning.Location.GetLineSpan().Path);
         Assert.Contains("Lines => throw new global::System.NotSupportedException(", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+    }
+
+    [Fact]
+    public void ManifestsThatMapAMemberToDifferentFieldsAreReportedAndNotUsedForIt()
+    {
+        var infrastructure = """
+            using Microsoft.EntityFrameworkCore;
+            using Shop.Domain;
+
+            namespace Shop.Infrastructure
+            {
+                public class ShopContext : DbContext { public DbSet<Order> Orders { get; set; } = null!; }
+                public class AuditContext : DbContext { public DbSet<Order> Orders { get; set; } = null!; }
+            }
+            """;
+        var shop = Manifest("""{ "name": "Lines", "kind": "navigation", "field": "items", "clrType": "System.Collections.Generic.IReadOnlyCollection`1" }""");
+        var audit = Manifest("""{ "name": "Lines", "kind": "navigation", "clrType": "System.Collections.Generic.IReadOnlyCollection`1" }""",
+            context: "Shop.Infrastructure.AuditContext");
+
+        var (result, _) = Generate(infrastructure, "ConflictingManifests",
+            ("Shop.Infrastructure.ShopContext.readonlymodel.json", shop), ("Shop.Infrastructure.AuditContext.readonlymodel.json", audit));
+
+        var warning = Assert.Single(result.Diagnostics, d => d.Id == "RDCTX009");
+        Assert.Contains("'Shop.Domain.Order.Lines' to different fields", warning.GetMessage());
+        Assert.DoesNotContain(result.Diagnostics, d => d.Id is "RDCTX006" or "RDCTX007");
+        Assert.DoesNotContain("Lines => items", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+    }
+
+    [Fact]
+    public void ManifestFileNamesIncludeTheNamespaceOfTheContext()
+    {
+        // Sales.AppDbContext and Billing.AppDbContext of one project get their own files.
+        Assert.Equal("UnitTests.ModelManifestTests+Sales+AppDbContext.readonlymodel.json", ReadonlyModelManifest.GetFileName(typeof(Sales.AppDbContext)));
+        Assert.Equal("UnitTests.ModelManifestTests+Billing+AppDbContext.readonlymodel.json", ReadonlyModelManifest.GetFileName(typeof(Billing.AppDbContext)));
     }
 
     [Fact]
@@ -292,6 +348,10 @@ public class ModelManifestTests
         Assert.True(result.Success, string.Join(Environment.NewLine, result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)));
         return stream.ToArray();
     }
+
+    private static class Sales { public sealed class AppDbContext; }
+
+    private static class Billing { public sealed class AppDbContext; }
 
     private sealed class InMemoryAdditionalText(string path, string text) : AdditionalText
     {

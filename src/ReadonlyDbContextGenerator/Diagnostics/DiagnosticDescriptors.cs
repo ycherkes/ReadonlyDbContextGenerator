@@ -52,6 +52,14 @@ internal static class DiagnosticDescriptors
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor ConflictingModelManifests = new(
+        id: "RDCTX009",
+        title: "EF model manifests map a member to different fields",
+        messageFormat: "EF model manifests of different contexts map '{0}' to different fields ('{1}' and '{2}'). Readonly entities are shared by all contexts, so the manifests are not used for this member; its field is inferred from naming conventions.",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public static readonly DiagnosticDescriptor InvalidModelManifest = new(
         id: "RDCTX007",
         title: "EF model manifest cannot be read",
