@@ -69,6 +69,64 @@ internal sealed class EntityClassifier
         baseType != null && !IsConverted(baseType)
         && (SyntaxHelper.FindEntityClassOrInterface(baseType) != null || IsExternalClass(baseType));
 
+    /// <summary>
+    /// Fluent API methods whose type arguments (or <c>typeof</c> arguments, in their non-generic forms) name entity
+    /// types: a derived TPH type that only <c>HasValue&lt;CardPayment&gt;</c> mentions has no DbSet and no navigation
+    /// pointing at it, but the readonly model needs its counterpart.
+    /// </summary>
+    private static readonly HashSet<string> EntityTypeMethods = new(StringComparer.Ordinal)
+    {
+        "Entity", "SharedTypeEntity", "HasValue", "HasBaseType", "HasOne", "HasMany", "OwnsOne", "OwnsMany", "Owned",
+        "HasForeignKey", "HasPrincipalKey", "UsingEntity", "ComplexProperty", "ApplyConfiguration"
+    };
+
+    /// <summary>Entity types named by Fluent API calls in contexts and configurations (see <see cref="EntityTypeMethods"/>).</summary>
+    public IReadOnlyList<INamedTypeSymbol> FindConfiguredEntityTypes(IEnumerable<SyntaxNode> contextAndConfigurationSyntax, Compilation compilation)
+    {
+        var result = new List<INamedTypeSymbol>();
+        var seen = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
+        foreach (var syntax in contextAndConfigurationSyntax)
+        {
+            var semanticModel = compilation.GetSemanticModel(syntax.SyntaxTree);
+            foreach (var operation in MemberTransferPlan.Operations(syntax, semanticModel).SelectMany(o => o.DescendantsAndSelf()))
+            {
+                if (operation is not IInvocationOperation invocation
+                    || !EntityTypeMethods.Contains(invocation.TargetMethod.Name)
+                    || invocation.TargetMethod.ContainingNamespace?.ToDisplayString() is not { } methodNamespace
+                    || !methodNamespace.StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                foreach (var typeArgument in invocation.TargetMethod.TypeArguments)
+                {
+                    Add(typeArgument);
+                }
+
+                foreach (var argument in invocation.Arguments)
+                {
+                    if (argument.Value is ITypeOfOperation typeOf)
+                    {
+                        Add(typeOf.TypeOperand);
+                    }
+                }
+            }
+        }
+
+        return result;
+
+        void Add(ITypeSymbol type)
+        {
+            if (type is INamedTypeSymbol { TypeKind: TypeKind.Class, IsStatic: false, SpecialType: SpecialType.None } named
+                && !IsConverted(named)
+                && (SyntaxHelper.FindEntityClassOrInterface(named) != null || IsExternalClass(named))
+                && seen.Add(named.OriginalDefinition))
+            {
+                result.Add((INamedTypeSymbol)named.OriginalDefinition);
+            }
+        }
+    }
+
     /// <summary>A class or record declared in a referenced, non-framework assembly.</summary>
     public static bool IsExternalClass(ITypeSymbol type) =>
         type is INamedTypeSymbol { TypeKind: TypeKind.Class, IsStatic: false, SpecialType: SpecialType.None } named

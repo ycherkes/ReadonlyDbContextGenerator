@@ -1,0 +1,254 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+
+namespace ReadonlyDbContextGenerator;
+
+/// <summary>
+/// EF Core derives conventional store names from CLR type names, and readonly types are renamed (<c>ReadOnlyX</c>):
+/// the table of an entity without a DbSet, default discriminator values, shadow foreign keys named after the
+/// principal type (<c>HasOne&lt;Customer&gt;().WithMany()</c>), implicit many-to-many join tables and column names
+/// that EF Core prefixes with the type name all differ from the original model. Each readonly context gets a model
+/// finalizing convention that restores the original names of everything not configured explicitly. A convention
+/// runs after all configuration, so it never overrides an explicit mapping (<c>ToTable</c>, <c>HasColumnName</c>,
+/// <c>HasValue</c>) and does not change how types are mapped.
+/// </summary>
+internal sealed class StoreNamesConventionEmitter
+{
+    public const string ConventionClassName = "ReadOnlyStoreNamesConvention";
+
+    private const string ConventionSetBuilderMetadataName = "Microsoft.EntityFrameworkCore.Metadata.Builders.ConventionSetBuilder";
+    private const string RelationalExtensionsMetadataName = "Microsoft.EntityFrameworkCore.RelationalEntityTypeExtensions";
+
+    private readonly bool _isRelational;
+    private readonly IReadOnlyList<(string ReadOnly, string Original)> _typeNames;
+
+    private StoreNamesConventionEmitter(bool isRelational, IReadOnlyList<(string ReadOnly, string Original)> typeNames)
+    {
+        _isRelational = isRelational;
+        _typeNames = typeNames;
+    }
+
+    /// <summary>
+    /// Null when the EF Core version has no <c>ModelConfigurationBuilder.Conventions</c> (EF Core 6 and older) or
+    /// no type is renamed.
+    /// </summary>
+    public static StoreNamesConventionEmitter Create(Compilation compilation, IEnumerable<ITypeSymbol> entityTypes,
+        IReadOnlyDictionary<ITypeSymbol, string> generatedTypeNames)
+    {
+        if (!IsSupported(compilation))
+        {
+            return null;
+        }
+
+        var typeNames = entityTypes
+            .Where(type => generatedTypeNames.ContainsKey(type.OriginalDefinition))
+            .Select(type => (ReadOnly: generatedTypeNames[type.OriginalDefinition], Original: type.Name))
+            .Distinct()
+            // Longest first, so that ReadOnlyOrderLine is restored as a whole, not as ReadOnlyOrder + "Line".
+            .OrderByDescending(pair => pair.ReadOnly.Length)
+            .ThenBy(pair => pair.ReadOnly, StringComparer.Ordinal)
+            .ToList();
+
+        return typeNames.Count == 0
+            ? null
+            : new StoreNamesConventionEmitter(compilation.GetTypeByMetadataName(RelationalExtensionsMetadataName) != null, typeNames);
+    }
+
+    public static bool IsSupported(Compilation compilation) => compilation.GetTypeByMetadataName(ConventionSetBuilderMetadataName) != null;
+
+    /// <summary>Whether the original context overrides <c>ConfigureConventions</c>: the convention is then registered in its copy.</summary>
+    public static bool DeclaresConfigureConventions(INamedTypeSymbol contextType) =>
+        contextType.GetMembers("ConfigureConventions").OfType<IMethodSymbol>().Any(method => method.IsOverride && method.Parameters.Length == 1);
+
+    /// <summary>Adds the registration of the convention to a copied <c>ConfigureConventions</c> override.</summary>
+    public static MemberDeclarationSyntax WithRegistration(MemberDeclarationSyntax member)
+    {
+        if (member is not MethodDeclarationSyntax { Identifier.ValueText: "ConfigureConventions", ParameterList.Parameters.Count: 1 } method
+            || !method.Modifiers.Any(SyntaxKind.OverrideKeyword))
+        {
+            return member;
+        }
+
+        var parameter = method.ParameterList.Parameters[0].Identifier.ValueText;
+        var registration = SyntaxFactory.ParseStatement($"{EscapeIdentifier(parameter)}.Conventions.Add(_ => new {ConventionClassName}());");
+
+        if (method.Body != null)
+        {
+            return method.WithBody(method.Body.AddStatements(registration));
+        }
+
+        if (method.ExpressionBody != null)
+        {
+            var body = SyntaxFactory.Block(SyntaxFactory.ExpressionStatement(method.ExpressionBody.Expression), registration);
+            return method.WithExpressionBody(null).WithSemicolonToken(default).WithBody(body);
+        }
+
+        return member;
+    }
+
+    public string Emit(string commonNamespace, string readonlyContextName, INamedTypeSymbol contextType, IEnumerable<string> dbSetNames)
+    {
+        var typeParameters = contextType.TypeParameters.Length == 0
+            ? string.Empty
+            : $"<{string.Join(", ", contextType.TypeParameters.Select(parameter => parameter.Name))}>";
+
+        var builder = new StringBuilder();
+        builder.AppendLine("// <auto-generated/>");
+        builder.AppendLine("#nullable enable");
+        builder.AppendLine();
+        builder.AppendLine("using Microsoft.EntityFrameworkCore;");
+        builder.AppendLine("using Microsoft.EntityFrameworkCore.Metadata;");
+        builder.AppendLine();
+        builder.AppendLine($"namespace {commonNamespace}");
+        builder.AppendLine("{");
+        builder.AppendLine($"    partial class {readonlyContextName}{typeParameters}");
+        builder.AppendLine("    {");
+
+        if (!DeclaresConfigureConventions(contextType))
+        {
+            builder.AppendLine("        protected override void ConfigureConventions(global::Microsoft.EntityFrameworkCore.ModelConfigurationBuilder configurationBuilder)");
+            builder.AppendLine("        {");
+            builder.AppendLine("            base.ConfigureConventions(configurationBuilder);");
+            builder.AppendLine($"            configurationBuilder.Conventions.Add(_ => new {ConventionClassName}());");
+            builder.AppendLine("        }");
+            builder.AppendLine();
+        }
+
+        builder.AppendLine("        /// <summary>");
+        builder.AppendLine("        /// Restores the store names that EF Core derives from the original type names (tables of entities without a DbSet,");
+        builder.AppendLine("        /// default discriminator values, shadow foreign keys, join tables) unless they are configured explicitly.");
+        builder.AppendLine("        /// </summary>");
+        builder.AppendLine($"        private sealed class {ConventionClassName} : global::Microsoft.EntityFrameworkCore.Metadata.Conventions.IModelFinalizingConvention");
+        builder.AppendLine("        {");
+        builder.AppendLine("            private static readonly (string ReadOnly, string Original)[] TypeNames =");
+        builder.AppendLine("            {");
+        foreach (var (readOnly, original) in _typeNames)
+        {
+            builder.AppendLine($"                ({Literal(readOnly)}, {Literal(original)}),");
+        }
+        builder.AppendLine("            };");
+        builder.AppendLine();
+        builder.AppendLine("            private static readonly global::System.Collections.Generic.HashSet<string> DbSetNames = new(global::System.StringComparer.Ordinal)");
+        builder.AppendLine("            {");
+        foreach (var dbSetName in dbSetNames.Distinct(StringComparer.Ordinal).OrderBy(name => name, StringComparer.Ordinal))
+        {
+            builder.AppendLine($"                {Literal(dbSetName)},");
+        }
+        builder.AppendLine("            };");
+        builder.AppendLine();
+        builder.AppendLine("            public void ProcessModelFinalizing(");
+        builder.AppendLine("                global::Microsoft.EntityFrameworkCore.Metadata.Builders.IConventionModelBuilder modelBuilder,");
+        builder.AppendLine("                global::Microsoft.EntityFrameworkCore.Metadata.Conventions.IConventionContext<global::Microsoft.EntityFrameworkCore.Metadata.Builders.IConventionModelBuilder> context)");
+        builder.AppendLine("            {");
+        if (_isRelational)
+        {
+            builder.AppendLine("                var tables = new global::System.Collections.Generic.List<(global::Microsoft.EntityFrameworkCore.Metadata.IConventionEntityType EntityType, string Table)>();");
+        }
+        builder.AppendLine("                foreach (var entityType in modelBuilder.Metadata.GetEntityTypes())");
+        builder.AppendLine("                {");
+        builder.AppendLine("                    if (entityType.GetDiscriminatorValue() is string discriminator");
+        builder.AppendLine("                        && IsByConvention(entityType.GetDiscriminatorValueConfigurationSource())");
+        builder.AppendLine("                        && discriminator == entityType.ShortName()");
+        builder.AppendLine("                        && Restore(discriminator) is { } originalDiscriminator)");
+        builder.AppendLine("                    {");
+        builder.AppendLine("                        entityType.SetDiscriminatorValue(originalDiscriminator);");
+        builder.AppendLine("                    }");
+        if (_isRelational)
+        {
+            builder.AppendLine();
+            builder.AppendLine("                    // Tables named after a DbSet keep their name; a derived type that shares the table of its base type");
+            builder.AppendLine("                    // (TPH) follows the base type.");
+            builder.AppendLine("                    if (IsByConvention(entityType.GetTableNameConfigurationSource())");
+            builder.AppendLine("                        && entityType.GetTableName() is { } table");
+            builder.AppendLine("                        && !DbSetNames.Contains(table)");
+            builder.AppendLine("                        && (entityType.BaseType == null || table != entityType.BaseType.GetTableName())");
+            builder.AppendLine("                        && Restore(table) is { } originalTable)");
+            builder.AppendLine("                    {");
+            builder.AppendLine("                        tables.Add((entityType, originalTable));");
+            builder.AppendLine("                    }");
+            builder.AppendLine();
+            builder.AppendLine("                    // Shadow properties that EF Core created (foreign keys named after the principal type; a name given in");
+            builder.AppendLine("                    // HasForeignKey(\"...\") is explicit) and columns that EF Core renames in");
+            builder.AppendLine("                    // the table, e.g. prefixes with the type name to resolve a clash between TPH siblings. A key of a type");
+            builder.AppendLine("                    // that shares the table of its owner maps to the owner's column, which has no readonly type name.");
+            builder.AppendLine("                    var store = global::Microsoft.EntityFrameworkCore.Metadata.StoreObjectIdentifier.Create(entityType, global::Microsoft.EntityFrameworkCore.Metadata.StoreObjectType.Table);");
+            builder.AppendLine("                    foreach (var property in entityType.GetDeclaredProperties())");
+            builder.AppendLine("                    {");
+            builder.AppendLine("                        if (IsByConvention(property.GetColumnNameConfigurationSource())");
+            builder.AppendLine("                            && (store == null ? property.GetColumnName() : property.GetColumnName(store.Value)) is { } column");
+            builder.AppendLine("                            && ((property.IsShadowProperty() && IsByConvention(property.GetConfigurationSource())) || column != property.Name)");
+            builder.AppendLine("                            && Restore(column) is { } originalColumn)");
+            builder.AppendLine("                        {");
+            builder.AppendLine("                            // A name EF Core chose for this table only (a TPH sibling clash) is an override for the table.");
+            builder.AppendLine("                            if (store != null && column != property.GetColumnName())");
+            builder.AppendLine("                            {");
+            builder.AppendLine("                                property.SetColumnName(originalColumn, store.Value);");
+            builder.AppendLine("                            }");
+            builder.AppendLine("                            else");
+            builder.AppendLine("                            {");
+            builder.AppendLine("                                property.SetColumnName(originalColumn);");
+            builder.AppendLine("                            }");
+            builder.AppendLine("                        }");
+            builder.AppendLine("                    }");
+        }
+        builder.AppendLine("                }");
+        if (_isRelational)
+        {
+            builder.AppendLine();
+            builder.AppendLine("                // Applied after all decisions: the table of a derived type is compared with the original name of its base.");
+            builder.AppendLine("                foreach (var (entityType, table) in tables)");
+            builder.AppendLine("                {");
+            builder.AppendLine("                    entityType.SetTableName(table);");
+            builder.AppendLine("                }");
+        }
+        builder.AppendLine("            }");
+        builder.AppendLine();
+        builder.AppendLine("            private static bool IsByConvention(global::Microsoft.EntityFrameworkCore.Metadata.ConfigurationSource? source) =>");
+        builder.AppendLine("                source is null or global::Microsoft.EntityFrameworkCore.Metadata.ConfigurationSource.Convention;");
+        builder.AppendLine();
+        builder.AppendLine("            /// <summary>The name with readonly type names replaced by the original ones; null when it has none.</summary>");
+        builder.AppendLine("            private static string? Restore(string name)");
+        builder.AppendLine("            {");
+        builder.AppendLine("                var result = new global::System.Text.StringBuilder(name.Length);");
+        builder.AppendLine("                var changed = false;");
+        builder.AppendLine("                for (var i = 0; i < name.Length;)");
+        builder.AppendLine("                {");
+        builder.AppendLine("                    var matched = false;");
+        builder.AppendLine("                    foreach (var (readOnly, original) in TypeNames)");
+        builder.AppendLine("                    {");
+        builder.AppendLine("                        var end = i + readOnly.Length;");
+        builder.AppendLine("                        if (string.CompareOrdinal(name, i, readOnly, 0, readOnly.Length) == 0");
+        builder.AppendLine("                            && (end == name.Length || !char.IsLower(name[end])))");
+        builder.AppendLine("                        {");
+        builder.AppendLine("                            result.Append(original);");
+        builder.AppendLine("                            i = end;");
+        builder.AppendLine("                            matched = changed = true;");
+        builder.AppendLine("                            break;");
+        builder.AppendLine("                        }");
+        builder.AppendLine("                    }");
+        builder.AppendLine();
+        builder.AppendLine("                    if (!matched)");
+        builder.AppendLine("                    {");
+        builder.AppendLine("                        result.Append(name[i]);");
+        builder.AppendLine("                        i++;");
+        builder.AppendLine("                    }");
+        builder.AppendLine("                }");
+        builder.AppendLine();
+        builder.AppendLine("                return changed ? result.ToString() : null;");
+        builder.AppendLine("            }");
+        builder.AppendLine("        }");
+        builder.AppendLine("    }");
+        builder.AppendLine("}");
+        return builder.ToString();
+    }
+
+    private static string Literal(string value) => SymbolDisplay.FormatLiteral(value, quote: true);
+
+    private static string EscapeIdentifier(string name) =>
+        SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None ? "@" + name : name;
+}

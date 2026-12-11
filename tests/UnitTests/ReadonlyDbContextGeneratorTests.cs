@@ -493,7 +493,7 @@ public class ReadonlyDbContextGeneratorTests
         var runResult = GeneratorHarness.RunAndAssertCompiles(source, "EntityConfigReferenceRegression");
 
         var generatedDbContext = Assert.Single(runResult.GeneratedSources,
-            sourceResult => sourceResult.SourceText.ToString().Contains("class ReadOnlyApplicationContext", StringComparison.Ordinal));
+            sourceResult => sourceResult.HintName == "ReadOnlyApplicationContext.g.cs");
         var generatedSource = generatedDbContext.SourceText.ToString();
 
         // The generated readonly DbContext must apply the generated readonly entity configuration,
@@ -708,7 +708,8 @@ namespace MyApp.Entities.Generated
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyUser.g.cs", expectedUserReadOnlySource),
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyOrder.g.cs", expectedOrderReadOnlySource),
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyMyDbContext.g.cs", expectedReadonlyDbContextSource),
-                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "IReadOnlyMyDbContext.g.cs", expectedIReadOnlyDbContextSource)
+                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "IReadOnlyMyDbContext.g.cs", expectedIReadOnlyDbContextSource),
+                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyMyDbContext.StoreNames.g.cs", StoreNamesSnapshots.NonRelational("MyApp.Entities.Generated", "ReadOnlyMyDbContext", [("ReadOnlyOrder", "Order"), ("ReadOnlyUser", "User")], "Users"))
                 }
             },
         };
@@ -903,7 +904,8 @@ namespace MyApp.Entities.Generated
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyParameterSetting.g.cs", expectedParameterSetting),
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyParameterSettingConfiguration.g.cs", expectedConfig),
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyMyDbContext.g.cs", expectedDbContext),
-                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "IReadOnlyMyDbContext.g.cs", expectedInterface)
+                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "IReadOnlyMyDbContext.g.cs", expectedInterface),
+                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyMyDbContext.StoreNames.g.cs", StoreNamesSnapshots.NonRelational("MyApp.Entities.Generated", "ReadOnlyMyDbContext", [("ReadOnlyParameterSetting", "ParameterSetting"), ("ReadOnlyTranslation", "Translation")], "ParameterSettings"))
                 }
             },
         };
@@ -1049,7 +1051,8 @@ namespace MyApp.Entities.Generated
                 {
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyDepartment.g.cs", expectedDepartment),
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyMyDbContext.g.cs", expectedDbContext),
-                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "IReadOnlyMyDbContext.g.cs", expectedInterface)
+                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "IReadOnlyMyDbContext.g.cs", expectedInterface),
+                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyMyDbContext.StoreNames.g.cs", StoreNamesSnapshots.NonRelational("MyApp.Entities.Generated", "ReadOnlyMyDbContext", [("ReadOnlyDepartment", "Department")], "Departments"))
                 }
             },
         };
@@ -1209,7 +1212,8 @@ namespace MyApp.Entities.Generated
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlySettingKey.g.cs", expectedSettingKey),
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyTranslation.g.cs", expectedTranslation),
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyMyDbContext.g.cs", expectedDbContext),
-                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "IReadOnlyMyDbContext.g.cs", expectedInterface)
+                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "IReadOnlyMyDbContext.g.cs", expectedInterface),
+                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyMyDbContext.StoreNames.g.cs", StoreNamesSnapshots.NonRelational("MyApp.Entities.Generated", "ReadOnlyMyDbContext", [("ReadOnlyTranslation", "Translation"), ("ReadOnlySettingKey", "SettingKey")], "SettingKeys"))
                 }
             },
         };
@@ -1373,7 +1377,8 @@ namespace MyApp.Entities.Generated
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyOrder.g.cs", expectedOrder),
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyShippingAddress.g.cs", expectedShippingAddress),
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyMyDbContext.g.cs", expectedDbContext),
-                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "IReadOnlyMyDbContext.g.cs", expectedInterface)
+                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "IReadOnlyMyDbContext.g.cs", expectedInterface),
+                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyMyDbContext.StoreNames.g.cs", StoreNamesSnapshots.NonRelational("MyApp.Entities.Generated", "ReadOnlyMyDbContext", [("ReadOnlyShippingAddress", "ShippingAddress"), ("ReadOnlyOrder", "Order")], "Orders"))
                 }
             },
         };
@@ -1521,7 +1526,8 @@ namespace MyApp.Entities.Generated
                 {
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyReservation.g.cs", expectedReservation),
                     (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyMyDbContext.g.cs", expectedDbContext),
-                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "IReadOnlyMyDbContext.g.cs", expectedInterface)
+                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "IReadOnlyMyDbContext.g.cs", expectedInterface),
+                    (typeof(ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator), "ReadOnlyMyDbContext.StoreNames.g.cs", StoreNamesSnapshots.NonRelational("MyApp.Entities.Generated", "ReadOnlyMyDbContext", [("ReadOnlyReservation", "Reservation")], "Reservations"))
                 }
             },
         };
