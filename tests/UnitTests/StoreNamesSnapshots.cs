@@ -47,7 +47,9 @@ internal static class StoreNamesSnapshots
                         {
                             foreach (var entityType in modelBuilder.Metadata.GetEntityTypes())
                             {
+                                // A shared-type entity's default discriminator is the name it was given, not a readonly type name.
                                 if (entityType.GetDiscriminatorValue() is string discriminator
+                                    && !entityType.HasSharedClrType
                                     && IsByConvention(entityType.GetDiscriminatorValueConfigurationSource())
                                     && discriminator == entityType.ShortName()
                                     && Restore(discriminator, NoNames) is { } originalDiscriminator)

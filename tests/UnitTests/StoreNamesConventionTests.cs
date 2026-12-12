@@ -149,6 +149,7 @@ namespace UnitTests
             {
                 b.Property<int>("Id");
                 b.Property<string>("Name");
+                b.HasDiscriminator<string>("Kind");
             });
             modelBuilder.Entity<StoreVendor>().HasKey(v => v.StoreVendorId);
             modelBuilder.Entity<StoreInvoice>().HasOne<StoreVendor>().WithMany();
@@ -181,6 +182,7 @@ namespace UnitTests
             Assert.Contains("ReadOnlyStoreTicket.Seat_Row", expected);
             Assert.Equal(2, expected.Count(column => column == "StoreParcel.ReadOnlyStoreParcelId"));
             Assert.Contains("ReadOnlyStoreBook.Name", expected);
+            Assert.Contains("ReadOnlyStoreBook discriminator=ReadOnlyStoreBook", expected);
             Assert.Contains("ReadOnlyStoreArticleReadOnlyStoreTopic.ArticlesId", expected);
             Assert.Contains("StoreInvoice.AccountReadOnlyStoreAccountId", expected);
             Assert.Contains("StoreRefund.AccountReadOnlyStoreAccountId1", expected);
