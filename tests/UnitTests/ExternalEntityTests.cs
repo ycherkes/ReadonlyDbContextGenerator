@@ -196,6 +196,73 @@ public class ExternalEntityTests
     }
 
     [Fact]
+    public void BackingFieldsConfiguredExplicitlyAreFoundInBaseTypes()
+    {
+        var domain = """
+            namespace Shop.Domain
+            {
+                public abstract class Document
+                {
+                    protected string _number = "";
+                    public int Id { get; private set; }
+                }
+
+                public class Order : Document
+                {
+                    private Order() { }
+                    public string Number => _number;
+                }
+            }
+            """;
+
+        var (result, _) = Generate(Context("b.Entity<Order>().Property(o => o.Number).HasField(\"_number\");"), domainSource: domain);
+
+        var order = result.GeneratedSource("ReadOnlyOrder.g.cs");
+        Assert.True(order.Contains("public string Number => _number;"), order);
+        Assert.DoesNotContain("string _number", order);
+        Assert.Contains("protected string _number;", result.GeneratedSource("ReadOnlyDocument.g.cs"));
+        Assert.DoesNotContain(result.Diagnostics, d => d.Id == "RDCTX004");
+    }
+
+    [Fact]
+    public void ConversionsConfiguredForANonGenericPropertiesTypeKeepTheType()
+    {
+        var domain = """
+            using System;
+            using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
+
+            namespace Shop.Domain
+            {
+                public sealed class CustomerId
+                {
+                    public CustomerId(Guid value) { Value = value; }
+                    public Guid Value { get; }
+                }
+
+                public sealed class CustomerIdConverter : ValueConverter<CustomerId, Guid>
+                {
+                    public CustomerIdConverter() : base(id => id.Value, value => new CustomerId(value)) { }
+                }
+
+                public class Customer
+                {
+                    private Customer() { }
+                    public CustomerId Id { get; private set; } = null!;
+                }
+            }
+            """;
+        var infrastructure = Context().Replace("DbSet<Order> Orders", "DbSet<Customer> Customers").Replace(
+            "protected override void OnModelCreating(ModelBuilder b)",
+            "protected override void ConfigureConventions(ModelConfigurationBuilder c) => c.Properties(typeof(CustomerId)).HaveConversion(typeof(CustomerIdConverter));\n                protected override void OnModelCreating(ModelBuilder b)");
+
+        var (result, _) = Generate(infrastructure, domainSource: domain);
+
+        var customer = result.GeneratedSource("ReadOnlyCustomer.g.cs");
+        Assert.True(customer.Contains("public global::Shop.Domain.CustomerId Id { get; private init; }"), customer);
+        Assert.DoesNotContain(result.GeneratedSources, source => source.HintName.StartsWith("ReadOnlyCustomerId", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void MembersTheUserDeclaresInAPartialReadonlyTypeAreNotGenerated()
     {
         var userPart = """

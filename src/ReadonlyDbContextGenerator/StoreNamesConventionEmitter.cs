@@ -308,9 +308,17 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                return Restore(property.Name, NavigationNames(entityType, property)) ?? property.Name;");
             builder.AppendLine("            }");
             builder.AppendLine();
-            builder.AppendLine("            /// <summary>An implicit many-to-many join entity: EF Core names it after the two types it joins (PostTag).</summary>");
+            builder.AppendLine("            /// <summary>");
+            builder.AppendLine("            /// An implicit many-to-many join entity: EF Core creates it by convention and names it after the two types it joins");
+            builder.AppendLine("            /// (PostTag). A join named explicitly (UsingEntity(\"...\")) keeps its name.");
+            builder.AppendLine("            /// </summary>");
             builder.AppendLine("            private static bool IsJoinEntityNamedAfterItsTypes(global::Microsoft.EntityFrameworkCore.Metadata.IConventionEntityType entityType)");
             builder.AppendLine("            {");
+            builder.AppendLine("                if (entityType.GetConfigurationSource() != global::Microsoft.EntityFrameworkCore.Metadata.ConfigurationSource.Convention)");
+            builder.AppendLine("                {");
+            builder.AppendLine("                    return false;");
+            builder.AppendLine("                }");
+            builder.AppendLine();
             builder.AppendLine("                var types = new global::System.Collections.Generic.List<string>();");
             builder.AppendLine("                foreach (var foreignKey in entityType.GetForeignKeys())");
             builder.AppendLine("                {");

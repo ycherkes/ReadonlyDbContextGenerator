@@ -68,6 +68,19 @@ namespace UnitTests
         public StoreSize Size { get; set; } = new();
     }
 
+    /// <summary>A many-to-many join named explicitly after the readonly types: the name is kept.</summary>
+    public sealed class StoreArticle
+    {
+        public int Id { get; set; }
+        public List<StoreTopic> Topics { get; set; } = new();
+    }
+
+    public sealed class StoreTopic
+    {
+        public int Id { get; set; }
+        public List<StoreArticle> Articles { get; set; } = new();
+    }
+
     public sealed class StoreBook
     {
         public int Id { get; set; }
@@ -109,6 +122,7 @@ namespace UnitTests
             modelBuilder.Entity<StoreBook>().ToTable("Books", t => t.Property(b => b.Title).HasColumnName("ReadOnlyStoreBookTitle"));
             modelBuilder.Entity<StoreAccount>().HasKey(a => a.ReadOnlyStoreAccountId);
             modelBuilder.Entity<StoreTicket>().ToTable("ReadOnlyStoreTicket").OwnsOne(t => t.Seat);
+            modelBuilder.Entity<StoreArticle>().HasMany(a => a.Topics).WithMany(t => t.Articles).UsingEntity("ReadOnlyStoreArticleReadOnlyStoreTopic");
             modelBuilder.Entity<StoreParcel>(parcel =>
             {
                 parcel.Property(p => p.Id).HasColumnName("ReadOnlyStoreParcelId");
@@ -150,6 +164,7 @@ namespace UnitTests
             Assert.Contains("ReadOnlyStoreTicket.Seat_Row", expected);
             Assert.Equal(2, expected.Count(column => column == "StoreParcel.ReadOnlyStoreParcelId"));
             Assert.Contains("ReadOnlyStoreBook.Name", expected);
+            Assert.Contains("ReadOnlyStoreArticleReadOnlyStoreTopic.ArticlesId", expected);
             Assert.Contains("StoreInvoice.AccountReadOnlyStoreAccountId", expected);
             Assert.Contains("StoreInvoice.StoreVendorId", expected);
             Assert.Equal(expected, Describe(readOnly.Model));

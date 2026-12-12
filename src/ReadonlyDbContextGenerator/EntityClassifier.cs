@@ -165,7 +165,7 @@ internal sealed class EntityClassifier
     /// <summary>
     /// Types EF Core stores through a value conversion: the model type of a <c>ValueConverter&lt;TModel, TProvider&gt;</c>
     /// declared in the project, the type of a property configured with <c>HasConversion</c>, and the type of
-    /// <c>Properties&lt;T&gt;()</c> in <c>ConfigureConventions</c>.
+    /// <c>Properties&lt;T&gt;()</c> or <c>Properties(typeof(T))</c> in <c>ConfigureConventions</c>.
     /// </summary>
     private static HashSet<ITypeSymbol> FindConvertedTypes(IEnumerable<SyntaxNode> contextAndConfigurationSyntax, Compilation compilation)
     {
@@ -240,6 +240,13 @@ internal sealed class EntityClassifier
                 else if (invocation.TargetMethod is { Name: "Properties", IsGenericMethod: true, TypeArguments.Length: 1 })
                 {
                     AddReferenceType(invocation.TargetMethod.TypeArguments[0]);
+                }
+                else if (invocation.TargetMethod is { Name: "Properties", IsGenericMethod: false }
+                         && invocation.TargetMethod.ContainingNamespace?.ToDisplayString().StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal) == true
+                         && invocation.Arguments.FirstOrDefault()?.Value is ITypeOfOperation typeOf)
+                {
+                    // Properties(typeof(CustomerId)) in ConfigureConventions.
+                    AddReferenceType(typeOf.TypeOperand);
                 }
             }
         }
