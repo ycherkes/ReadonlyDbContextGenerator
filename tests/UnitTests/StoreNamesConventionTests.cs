@@ -142,6 +142,17 @@ namespace UnitTests
         public string Code { get; set; } = "";
     }
 
+    /// <summary>A DbSet of one entity named like the readonly name of another entity, which has no DbSet.</summary>
+    public sealed class StoreAudit
+    {
+        public int Id { get; set; }
+    }
+
+    public sealed class StorePage
+    {
+        public int Id { get; set; }
+    }
+
     public sealed class StoreInvoice
     {
         public int Id { get; set; }
@@ -156,6 +167,7 @@ namespace UnitTests
     public sealed class StoreNamesDbContext(DbContextOptions<StoreNamesDbContext> options) : DbContext(options)
     {
         public DbSet<StoreShape> Shapes { get; set; } = null!;
+        public DbSet<StoreAudit> ReadOnlyStorePage { get; set; } = null!;
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -168,6 +180,7 @@ namespace UnitTests
             modelBuilder.Entity<StoreTicket>().ToTable("ReadOnlyStoreTicket").OwnsOne(t => t.Seat);
             modelBuilder.Entity<StoreArticle>().HasMany(a => a.Topics).WithMany(t => t.Articles).UsingEntity("ReadOnlyStoreArticleReadOnlyStoreTopic");
             modelBuilder.Entity<StoreRefund>();
+            modelBuilder.Entity<StorePage>();
             modelBuilder.Entity<StoreDocument>();
             modelBuilder.Entity<StoreMemo>();
             modelBuilder.Entity<StoreReceipt>();
@@ -224,6 +237,8 @@ namespace UnitTests
             Assert.Contains("StoreInvoice.AccountReadOnlyStoreAccountId", expected);
             Assert.Contains("StoreRefund.AccountReadOnlyStoreAccountId1", expected);
             Assert.Contains("StoreGift.StoreBookId1", expected);
+            Assert.Contains("ReadOnlyStorePage.Id", expected);
+            Assert.Contains("StorePage.Id", expected);
             Assert.Equal(2, expected.Count(column => column.StartsWith("StoreDocument.", StringComparison.Ordinal) && column.EndsWith("Code", StringComparison.Ordinal)));
             Assert.Equal(3, expected.Count(column => column.StartsWith("StoreLetter.", StringComparison.Ordinal)));
             foreach (var navigation in new[] { "Sent", "Received" })
