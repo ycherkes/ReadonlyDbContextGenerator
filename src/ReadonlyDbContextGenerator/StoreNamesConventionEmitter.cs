@@ -152,7 +152,9 @@ internal sealed class StoreNamesConventionEmitter
         }
         builder.AppendLine("                foreach (var entityType in modelBuilder.Metadata.GetEntityTypes())");
         builder.AppendLine("                {");
+        builder.AppendLine("                    // A shared-type entity's default discriminator is the name it was given, not a readonly type name.");
         builder.AppendLine("                    if (entityType.GetDiscriminatorValue() is string discriminator");
+        builder.AppendLine("                        && !entityType.HasSharedClrType");
         builder.AppendLine("                        && IsByConvention(entityType.GetDiscriminatorValueConfigurationSource())");
         builder.AppendLine("                        && discriminator == entityType.ShortName()");
         builder.AppendLine("                        && Restore(discriminator, NoNames) is { } originalDiscriminator)");
