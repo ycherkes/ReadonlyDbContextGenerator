@@ -44,6 +44,29 @@ namespace UnitTests
         public StoreLabel? ReadOnlyStoreLabel { get; set; }
     }
 
+    public sealed class StoreBook
+    {
+        public int Id { get; set; }
+        public string Title { get; set; } = "";
+    }
+
+    /// <summary>A key whose name looks like a readonly type name, and one that starts with the type name.</summary>
+    public sealed class StoreAccount
+    {
+        public int ReadOnlyStoreAccountId { get; set; }
+    }
+
+    public sealed class StoreVendor
+    {
+        public int StoreVendorId { get; set; }
+    }
+
+    public sealed class StoreInvoice
+    {
+        public int Id { get; set; }
+        public StoreAccount? Account { get; set; }
+    }
+
     /// <summary>
     /// Store names that EF Core derives from type names (no DbSet for <see cref="StoreLabel"/>, default
     /// discriminators, a shadow foreign key without navigation) next to names configured explicitly with values that
@@ -59,6 +82,10 @@ namespace UnitTests
             modelBuilder.Entity<StoreSquare>();
             modelBuilder.Entity<StoreLabel>().HasOne<StoreShape>().WithMany();
             modelBuilder.Entity<StoreCustomer>().OwnsOne(c => c.ReadOnlyStoreAddress);
+            modelBuilder.Entity<StoreBook>().ToTable("Books", t => t.Property(b => b.Title).HasColumnName("ReadOnlyStoreBookTitle"));
+            modelBuilder.Entity<StoreAccount>().HasKey(a => a.ReadOnlyStoreAccountId);
+            modelBuilder.Entity<StoreVendor>().HasKey(v => v.StoreVendorId);
+            modelBuilder.Entity<StoreInvoice>().HasOne<StoreVendor>().WithMany();
             modelBuilder.Entity<StoreNote>(note =>
             {
                 note.ToTable("ReadOnlyStoreNote");
@@ -84,6 +111,9 @@ namespace UnitTests
             Assert.Contains("ReadOnlyStoreNote.ReadOnlyStoreLabelId", expected);
             Assert.Contains("StoreCustomer.ReadOnlyStoreAddress_Street", expected);
             Assert.Contains("StoreCustomer.ReadOnlyStoreLabelId", expected);
+            Assert.Contains("Books.ReadOnlyStoreBookTitle", expected);
+            Assert.Contains("StoreInvoice.AccountReadOnlyStoreAccountId", expected);
+            Assert.Contains("StoreInvoice.StoreVendorId", expected);
             Assert.Equal(expected, Describe(readOnly.Model));
         }
 
@@ -103,6 +133,13 @@ namespace UnitTests
                 original.Entry(label).Property("StoreShapeId").CurrentValue = circle.Id;
                 original.Add(new StoreNote { Text = "note" });
                 original.Add(new StoreCustomer { ReadOnlyStoreAddress = new StoreAddress { Street = "Main" }, ReadOnlyStoreLabel = label });
+                original.Add(new StoreBook { Title = "Dune" });
+                var vendor = new StoreVendor();
+                original.Add(vendor);
+                var invoice = new StoreInvoice { Account = new StoreAccount() };
+                original.Add(invoice);
+                original.SaveChanges();
+                original.Entry(invoice).Property("StoreVendorId").CurrentValue = vendor.StoreVendorId;
                 original.SaveChanges();
             }
 
@@ -114,6 +151,12 @@ namespace UnitTests
             var customer = Assert.Single(readOnly.Set<Generated.ReadOnlyStoreCustomer>().Include(c => c.ReadOnlyStoreLabel));
             Assert.Equal("Main", customer.ReadOnlyStoreAddress.Street);
             Assert.Equal("round", customer.ReadOnlyStoreLabel?.Text);
+            Assert.Equal("Dune", Assert.Single(readOnly.Set<Generated.ReadOnlyStoreBook>()).Title);
+            var readInvoice = Assert.Single(readOnly.Set<Generated.ReadOnlyStoreInvoice>().Include(i => i.Account));
+            Assert.NotNull(readInvoice.Account);
+            var vendorKey = readOnly.Model.FindEntityType(typeof(Generated.ReadOnlyStoreInvoice))!.GetForeignKeys()
+                .Single(fk => fk.PrincipalEntityType.ClrType == typeof(Generated.ReadOnlyStoreVendor)).Properties.Single().Name;
+            Assert.Equal(1, readOnly.Set<Generated.ReadOnlyStoreInvoice>().Count(i => EF.Property<int?>(i, vendorKey) != null));
         }
 
         [Fact]
