@@ -92,7 +92,7 @@ internal sealed class ExternalEntityEmitter
         {
             // Field initializers are IL only. A collection field gets an empty collection, as the original most likely does,
             // so an unloaded navigation is empty rather than null; a field declared nullable stays null.
-            var initializer = IsConstructibleCollection(field.Type) && (field.IsReadOnly || !IsAnnotated(field.Type)) ? " = new()" : string.Empty;
+            var initializer = (field.IsReadOnly || !IsAnnotated(field.Type)) && CollectionInitializer(field.Type) is { } collection ? " = " + collection : string.Empty;
             members.Append(Oblivious(field.Type,
                 Attributes(field.GetAttributes(), "    ")
                 + $"    {Accessibility(field.DeclaredAccessibility)} {(field.IsReadOnly ? "readonly " : "")}{Render(field.Type)} {Escape(field.Name)}{initializer};" + Environment.NewLine));
@@ -303,6 +303,32 @@ internal sealed class ExternalEntityEmitter
         type is INamedTypeSymbol named
         && (named.OriginalDefinition.SpecialType == SpecialType.System_Collections_Generic_IReadOnlyCollection_T
             || named.AllInterfaces.Any(i => i.OriginalDefinition.SpecialType == SpecialType.System_Collections_Generic_IReadOnlyCollection_T));
+
+    /// <summary>
+    /// An empty collection for a field of a collection type: <c>new()</c> of a constructible class, a List or HashSet of the
+    /// readonly element type for a collection interface; null for other types.
+    /// </summary>
+    private string CollectionInitializer(ITypeSymbol type)
+    {
+        if (IsConstructibleCollection(type))
+        {
+            return "new()";
+        }
+
+        if (type is not INamedTypeSymbol { TypeKind: TypeKind.Interface, IsGenericType: true, TypeArguments.Length: 1 } named
+            || named.ContainingNamespace?.ToDisplayString() != "System.Collections.Generic")
+        {
+            return null;
+        }
+
+        var element = Render(named.TypeArguments[0]);
+        return named.Name switch
+        {
+            "IEnumerable" or "ICollection" or "IList" or "IReadOnlyCollection" or "IReadOnlyList" => $"new global::System.Collections.Generic.List<{element}>()",
+            "ISet" or "IReadOnlySet" => $"new global::System.Collections.Generic.HashSet<{element}>()",
+            _ => null,
+        };
+    }
 
     private static bool IsConstructibleCollection(ITypeSymbol type) =>
         type is INamedTypeSymbol { TypeKind: TypeKind.Class, IsAbstract: false, IsGenericType: true } named
