@@ -34,13 +34,34 @@ internal sealed class EntityClassifier
         _entityAssemblies = entityAssemblies;
     }
 
-    public static EntityClassifier Create(IReadOnlyList<EntityInfo> entities, IEnumerable<SyntaxNode> contextAndConfigurationSyntax, Compilation compilation)
+    public static EntityClassifier Create(IReadOnlyList<EntityInfo> entities, IEnumerable<SyntaxNode> contextAndConfigurationSyntax, Compilation compilation,
+        ModelManifestSet manifests = null)
     {
         var listed = new HashSet<ITypeSymbol>(entities.Select(entity => entity.Type.OriginalDefinition), SymbolEqualityComparer.Default);
         var assemblies = new HashSet<IAssemblySymbol>(
             entities.Where(entity => entity.Type.DeclaringSyntaxReferences.Length == 0).Select(entity => entity.Type.ContainingAssembly).Where(assembly => assembly != null),
             SymbolEqualityComparer.Default);
-        return new EntityClassifier(listed, FindConvertedTypes(contextAndConfigurationSyntax, compilation), assemblies);
+        var converted = FindConvertedTypes(contextAndConfigurationSyntax, compilation);
+
+        // A manifest knows exactly which types the model maps as entities and which it stores through a conversion,
+        // also when that is configured where the generator does not look (a base context or a convention elsewhere).
+        foreach (var name in manifests?.ConvertedTypeNames ?? [])
+        {
+            if (compilation.GetTypeByMetadataName(name) is { IsReferenceType: true, SpecialType: SpecialType.None } type)
+            {
+                converted.Add(type.OriginalDefinition);
+            }
+        }
+
+        foreach (var name in manifests?.EntityTypeNames ?? [])
+        {
+            if (compilation.GetTypeByMetadataName(name) is { } type)
+            {
+                listed.Add(type.OriginalDefinition);
+            }
+        }
+
+        return new EntityClassifier(listed, converted, assemblies);
     }
 
     public bool IsConverted(ITypeSymbol type) => type != null && _convertedTypes.Contains(type.OriginalDefinition);

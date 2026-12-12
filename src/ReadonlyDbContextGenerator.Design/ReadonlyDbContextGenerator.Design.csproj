@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<Authors>Yevhen Cherkes</Authors>
+		<Copyright>Yevhen Cherkes 2024 - $([System.DateTime]::Now.Year)</Copyright>
+		<Description>Writes the EF Core model manifest ({Context}.readonlymodel.json) that ReadonlyDbContextGenerator reads to classify entity members exactly. The manifest is written by dotnet ef migrations add and remove.</Description>
+		<LangVersion>latest</LangVersion>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<GenerateRuntimeConfigurationFiles>false</GenerateRuntimeConfigurationFiles>
+		<PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+		<PackageProjectUrl>https://github.com/ycherkes/ReadonlyDbContextGenerator</PackageProjectUrl>
+		<PackageReadmeFile>README.md</PackageReadmeFile>
+		<PackageRequireLicenseAcceptance>True</PackageRequireLicenseAcceptance>
+		<PackageTags>readonly dbcontext replica efcore design</PackageTags>
+		<RepositoryType>git</RepositoryType>
+		<RepositoryUrl>https://github.com/ycherkes/ReadonlyDbContextGenerator</RepositoryUrl>
+		<TargetFramework>net8.0</TargetFramework>
+		<Title>Readonly DbContext Generator: EF model manifest</Title>
+		<Version>0.6.0</Version>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<None Include="..\..\README.md" Pack="true" PackagePath="\" />
+		<None Include="build\ReadonlyDbContextGenerator.Design.props" Pack="true" PackagePath="build\" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<!-- The project that runs dotnet ef references Microsoft.EntityFrameworkCore.Design itself, in its own version. -->
+		<PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="8.0.0" PrivateAssets="all" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="UnitTests" />
+	</ItemGroup>
+</Project>

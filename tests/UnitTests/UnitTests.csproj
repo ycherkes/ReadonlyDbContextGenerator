@@ -30,6 +30,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\ReadonlyDbContextGenerator\ReadonlyDbContextGenerator.csproj" />
+    <ProjectReference Include="..\..\src\ReadonlyDbContextGenerator.Design\ReadonlyDbContextGenerator.Design.csproj" />
     <ProjectReference Include="..\..\src\ReadonlyDbContextGenerator\ReadonlyDbContextGenerator.csproj"
                       OutputItemType="Analyzer"
                       ReferenceOutputAssembly="false" />

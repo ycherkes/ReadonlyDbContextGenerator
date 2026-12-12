@@ -38,12 +38,15 @@ internal sealed class ExternalEntityEmitter
     private readonly EntityClassifier _classifier;
     private readonly string _namespace;
     private readonly Dictionary<string, Location> _referencedMembers;
+    private readonly ModelManifestSet _manifests;
     private readonly Dictionary<string, string> _configuredFields = new(StringComparer.Ordinal);
     private readonly HashSet<IAssemblySymbol> _reportedReferenceAssemblies = new(SymbolEqualityComparer.Default);
 
     public ExternalEntityEmitter(Compilation compilation, IReadOnlyDictionary<ITypeSymbol, string> generatedTypeNames,
-        EntityClassifier classifier, string generatedNamespace, IEnumerable<SyntaxNode> contextAndConfigurationSyntax)
+        EntityClassifier classifier, string generatedNamespace, IEnumerable<SyntaxNode> contextAndConfigurationSyntax,
+        ModelManifestSet manifests = null)
     {
+        _manifests = manifests ?? ModelManifestSet.Empty;
         _compilation = compilation;
         _allMembersCompilation = new Lazy<Compilation>(() =>
             compilation.WithOptions(compilation.Options.WithMetadataImportOptions(MetadataImportOptions.All)));
@@ -144,10 +147,10 @@ internal sealed class ExternalEntityEmitter
             return $"{accessibility} {propertyType} {name} {accessors}";
         }
 
-        // A property over a field configured explicitly (HasField, [BackingField]) or one EF Core finds by convention
-        // (_lines, _Lines, m_lines, m_Lines, lines).
-        var backingField = ConfiguredField(type, property) is { } configuredField
-            ? fields.FirstOrDefault(f => f.Name == configuredField)
+        // A property over the field a model manifest names, a field configured explicitly (HasField, [BackingField]),
+        // or one EF Core finds by convention (_lines, _Lines, m_lines, m_Lines, lines).
+        var backingField = (_manifests.FieldOf(type, property.Name) ?? ConfiguredField(type, property)) is { } knownField
+            ? fields.FirstOrDefault(f => f.Name == knownField) ?? FindInheritedField(type, knownField)
             : null;
         backingField ??= BackingFieldCandidates(property.Name).Select(candidate => fields.FirstOrDefault(f => f.Name == candidate)).FirstOrDefault(f => f != null);
         if (backingField != null)
@@ -178,6 +181,24 @@ internal sealed class ExternalEntityEmitter
                 $"{type.ToDisplayString()}.{property.Name}", readonlyName,
                 $"Its getter in '{readonlyName}' throws NotSupportedException; declare the property in a partial '{readonlyName}' in this project to give it a body."));
             return $"{accessibility} {propertyType} {name} => throw new global::System.NotSupportedException(\"'{type.Name}.{property.Name}' is computed in another assembly; declare it in a partial {readonlyName} to give it a body (see warning RDCTX004).\");";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// A field that a base type declares and the readonly counterpart of that base type keeps: a base type that is
+    /// generated as well, and a field the derived type can access.
+    /// </summary>
+    private IFieldSymbol FindInheritedField(INamedTypeSymbol type, string name)
+    {
+        for (var baseType = type.BaseType; baseType != null && TryGetReadonlyName(baseType, out _); baseType = baseType.BaseType)
+        {
+            var view = _allMembersCompilation.Value.GetTypeByMetadataName(GetFullMetadataName(baseType.OriginalDefinition)) ?? baseType;
+            if (view.GetMembers(name).OfType<IFieldSymbol>().FirstOrDefault() is { } field)
+            {
+                return field.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Private ? null : field;
+            }
         }
 
         return null;
