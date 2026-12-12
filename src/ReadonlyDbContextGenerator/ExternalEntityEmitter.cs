@@ -87,7 +87,9 @@ internal sealed class ExternalEntityEmitter
 
         foreach (var field in fields.Where(field => !field.Name.StartsWith("<", StringComparison.Ordinal) && !userMembers.Contains(field.Name)))
         {
-            var initializer = field.IsReadOnly && IsConstructibleCollection(field.Type) ? " = new()" : string.Empty;
+            // Field initializers are IL only. A collection field gets an empty collection, as the original most likely does,
+            // so an unloaded navigation is empty rather than null; a field declared nullable stays null.
+            var initializer = IsConstructibleCollection(field.Type) && (field.IsReadOnly || !IsAnnotated(field.Type)) ? " = new()" : string.Empty;
             members.Append(Oblivious(field.Type,
                 Attributes(field.GetAttributes(), "    ")
                 + $"    {Accessibility(field.DeclaredAccessibility)} {(field.IsReadOnly ? "readonly " : "")}{Render(field.Type)} {Escape(field.Name)}{initializer};" + Environment.NewLine));
