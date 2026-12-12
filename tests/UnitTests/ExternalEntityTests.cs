@@ -420,6 +420,39 @@ public class ExternalEntityTests
     }
 
     [Fact]
+    public void CollectionFieldsAreInitializedUnlessNullable()
+    {
+        var domain = """
+            using System.Collections.Generic;
+
+            namespace Shop.Domain
+            {
+                public class OrderLine
+                {
+                    private OrderLine() { }
+                    public int Id { get; private set; }
+                }
+
+                public class Order
+                {
+                    private List<OrderLine> _lines = new();
+                    private List<OrderLine>? _archived;
+                    private Order() { }
+                    public int Id { get; private set; }
+                    public IReadOnlyCollection<OrderLine> Lines => _lines;
+                    public IReadOnlyCollection<OrderLine>? Archived => _archived;
+                }
+            }
+            """;
+
+        var (result, _) = Generate(Context(), domainSource: domain);
+
+        var order = result.GeneratedSource("ReadOnlyOrder.g.cs");
+        Assert.True(order.Contains("private global::System.Collections.Generic.List<ReadOnlyOrderLine> _lines = new();"), order);
+        Assert.True(order.Contains("private global::System.Collections.Generic.List<ReadOnlyOrderLine>? _archived;"), order);
+    }
+
+    [Fact]
     public void MembersTheUserDeclaresInAPartialReadonlyTypeAreNotGenerated()
     {
         var userPart = """
