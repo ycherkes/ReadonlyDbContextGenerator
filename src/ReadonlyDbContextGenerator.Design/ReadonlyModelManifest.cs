@@ -131,7 +131,8 @@ public static class ReadonlyModelManifest
     {
         foreach (var property in type.GetDeclaredProperties().Where(property => !property.IsShadowProperty()))
         {
-            yield return Describe("property", property, property.ClrType, IsConverted(property));
+            // An indexer property (IndexerProperty("Extra")) is stored through the indexer, not a CLR property of its name.
+            yield return Describe(property.IsIndexerProperty() ? "indexer" : "property", property, property.ClrType, IsConverted(property));
         }
 
         foreach (var complexProperty in type.GetDeclaredComplexProperties())

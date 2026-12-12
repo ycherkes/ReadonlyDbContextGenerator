@@ -336,7 +336,7 @@ internal sealed class ManifestEntityType(string clrType, IReadOnlyList<ManifestM
     public bool IsComplex { get; } = isComplex;
 }
 
-/// <param name="kind">property, complex, navigation or skipNavigation.</param>
+/// <param name="kind">property, indexer (an indexer property such as <c>IndexerProperty("Extra")</c>), complex, navigation or skipNavigation.</param>
 /// <param name="declaringType">The CLR type that declares the member (a base class for inherited members).</param>
 /// <param name="fieldOnly">The member is a field without a property (<c>Property("_note")</c>).</param>
 internal sealed class ManifestMember(string name, string kind, string declaringType, string field, string clrType, bool converted, bool fieldOnly)
@@ -464,6 +464,16 @@ internal sealed class ModelManifestSet
                 if (declaringType == null)
                 {
                     return $"type '{member.DeclaringType}' of member '{member.Name}' does not exist";
+                }
+
+                if (member.Kind == "indexer")
+                {
+                    if (!SelfAndBaseTypes(declaringType).Any(type => type.GetMembers().Any(symbol => symbol is IPropertySymbol { IsIndexer: true })))
+                    {
+                        return $"indexer of '{member.DeclaringType}' does not exist";
+                    }
+
+                    continue;
                 }
 
                 if (!member.FieldOnly && !declaringType.GetMembers(member.Name).Any(symbol => symbol is IPropertySymbol))

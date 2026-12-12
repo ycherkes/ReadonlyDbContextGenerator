@@ -96,6 +96,12 @@ public class ModelManifestTests
                 public Location Site { get; private set; } = null!;
             }
 
+            public class Settings : Entity
+            {
+                private readonly Dictionary<string, object?> values = new();
+                public object? this[string key] { get => values.TryGetValue(key, out var value) ? value : null; set => values[key] = value; }
+            }
+
             public class Customer
             {
                 private Customer() { }
@@ -407,6 +413,33 @@ public class ModelManifestTests
         Assert.Single(result.Diagnostics, d => d.Id == "RDCTX009");
         Assert.DoesNotContain(result.GeneratedSources, s => s.HintName == "ReadOnlyCustomerId.g.cs");
         Assert.Contains("public global::Shop.Domain.CustomerId Id { get; private init; }", result.GeneratedSource("ReadOnlyCustomer.g.cs"));
+    }
+
+    [Fact]
+    public void IndexerPropertiesAreWrittenAsIndexersAndDoNotMakeTheManifestStale()
+    {
+        var domain = LoadDomain();
+        var modelBuilder = Microsoft.EntityFrameworkCore.Metadata.Conventions.SqliteConventionSetBuilder.CreateModelBuilder();
+        modelBuilder.Entity(domain.GetType("Shop.Domain.Settings", throwOnError: true)!, e => e.IndexerProperty(typeof(string), "Extra"));
+        using var context = new DbContext(new DbContextOptionsBuilder().UseSqlite("Data Source=:memory:").Options);
+        var model = Microsoft.EntityFrameworkCore.Infrastructure.AccessorExtensions.GetService<Microsoft.EntityFrameworkCore.Infrastructure.IModelRuntimeInitializer>(context)
+            .Initialize(modelBuilder.FinalizeModel(), designTime: true);
+        var manifest = ReadonlyModelManifest.ToJson(model, typeof(ModelManifestTests))
+            .Replace("\"context\": \"UnitTests.ModelManifestTests\"", "\"context\": \"Shop.Infrastructure.ShopContext\"");
+
+        Assert.True(manifest.Contains("\"kind\": \"indexer\"") && manifest.Contains("\"name\": \"Extra\""), manifest);
+        var (result, _) = Generate(Infrastructure, "IndexerManifest", ("ShopContext.readonlymodel.json", manifest));
+        Assert.DoesNotContain(result.Diagnostics, d => d.Id is "RDCTX006" or "RDCTX007");
+    }
+
+    [Fact]
+    public void IndexerOfATypeWithoutIndexerMakesTheManifestStale()
+    {
+        var manifest = Manifest("""{ "name": "Extra", "kind": "indexer", "clrType": "System.String" }""");
+
+        var (result, _) = Generate(Infrastructure, "StaleIndexer", ("ShopContext.readonlymodel.json", manifest));
+
+        Assert.Contains("indexer of 'Shop.Domain.Order' does not exist", Assert.Single(result.Diagnostics, d => d.Id == "RDCTX006").GetMessage());
     }
 
     [Fact]
