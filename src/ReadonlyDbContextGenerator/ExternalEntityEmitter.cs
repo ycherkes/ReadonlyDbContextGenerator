@@ -88,8 +88,9 @@ internal sealed class ExternalEntityEmitter
         foreach (var field in fields.Where(field => !field.Name.StartsWith("<", StringComparison.Ordinal) && !userMembers.Contains(field.Name)))
         {
             var initializer = field.IsReadOnly && IsConstructibleCollection(field.Type) ? " = new()" : string.Empty;
-            members.Append(Attributes(field.GetAttributes(), "    "));
-            members.AppendLine($"    {Accessibility(field.DeclaredAccessibility)} {(field.IsReadOnly ? "readonly " : "")}{Render(field.Type)} {Escape(field.Name)}{initializer};");
+            members.Append(Oblivious(field.Type,
+                Attributes(field.GetAttributes(), "    ")
+                + $"    {Accessibility(field.DeclaredAccessibility)} {(field.IsReadOnly ? "readonly " : "")}{Render(field.Type)} {Escape(field.Name)}{initializer};" + Environment.NewLine));
         }
 
         foreach (var property in view.GetMembers().OfType<IPropertySymbol>()
@@ -99,8 +100,7 @@ internal sealed class ExternalEntityEmitter
             var declaration = EmitProperty(view, property, fields, readonlyName, reportDiagnostic);
             if (declaration != null)
             {
-                members.Append(Attributes(property.GetAttributes(), "    "));
-                members.AppendLine(declaration);
+                members.Append(Oblivious(property.Type, Attributes(property.GetAttributes(), "    ") + declaration + Environment.NewLine));
             }
         }
 
@@ -296,6 +296,15 @@ internal sealed class ExternalEntityEmitter
         && named.InstanceConstructors.Any(c => c.Parameters.Length == 0 && c.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Public);
 
     private static bool IsAnnotated(ITypeSymbol type) => type.NullableAnnotation == NullableAnnotation.Annotated;
+
+    /// <summary>
+    /// A member whose reference type has no nullable annotation (a domain compiled without nullable reference types) is
+    /// declared in a disabled annotation context, so EF Core infers the same optional column for the readonly copy.
+    /// </summary>
+    private static string Oblivious(ITypeSymbol type, string declaration) =>
+        type.IsReferenceType && type.NullableAnnotation == NullableAnnotation.None
+            ? "#nullable disable annotations" + Environment.NewLine + declaration + "#nullable restore annotations" + Environment.NewLine
+            : declaration;
 
     private static string AccessorAccessibility(IPropertySymbol property, IMethodSymbol accessor) =>
         accessor == null || accessor.DeclaredAccessibility == property.DeclaredAccessibility ? "" : Accessibility(accessor.DeclaredAccessibility) + " ";
