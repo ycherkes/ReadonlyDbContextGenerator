@@ -183,6 +183,39 @@ internal sealed class EntityClassifier
                 {
                     AddReferenceType(builder.TypeArguments[0]);
                 }
+                else if (invocation.TargetMethod.Name == "HasConversion"
+                         && invocation.TargetMethod.ContainingNamespace?.ToDisplayString().StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal) == true)
+                {
+                    // A non-generic PropertyBuilder (Property("Id")): the type of the property it configures, and the model
+                    // type of a converter given as an instance, a type argument or a typeof.
+                    for (var receiver = invocation.Instance as IInvocationOperation; receiver != null; receiver = receiver.Instance as IInvocationOperation)
+                    {
+                        if (ExternalEntityEmitter.ConfiguredProperty(receiver) is { } property)
+                        {
+                            AddReferenceType(property.Type);
+                            break;
+                        }
+                    }
+
+                    var converters = invocation.TargetMethod.TypeArguments
+                        .Concat(invocation.Arguments.Select(argument => argument.Value switch
+                        {
+                            ITypeOfOperation typeOf => typeOf.TypeOperand,
+                            IConversionOperation conversion => conversion.Operand.Type,
+                            var value => value.Type,
+                        }));
+                    foreach (var converter in converters)
+                    {
+                        for (var current = converter as INamedTypeSymbol; current != null; current = current.BaseType)
+                        {
+                            if (SymbolEqualityComparer.Default.Equals(current.OriginalDefinition, valueConverter))
+                            {
+                                AddReferenceType(current.TypeArguments[0]);
+                                break;
+                            }
+                        }
+                    }
+                }
                 else if (invocation.TargetMethod is { Name: "Properties", IsGenericMethod: true, TypeArguments.Length: 1 })
                 {
                     AddReferenceType(invocation.TargetMethod.TypeArguments[0]);
