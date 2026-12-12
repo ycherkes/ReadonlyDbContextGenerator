@@ -10,8 +10,9 @@ namespace ReadonlyDbContextGenerator.Design;
 
 /// <summary>
 /// The EF Core model manifest that ReadonlyDbContextGenerator reads as an additional file
-/// (<c>{Namespace}.{Context}.readonlymodel.json</c>). It lists what the model maps for each CLR type: properties, navigations,
-/// complex properties, the fields EF Core uses for them, and which properties are stored through a value conversion.
+/// (<c>{Namespace}.{Context}.readonlymodel.json</c>). It lists what the model maps for each CLR type of an entity or complex
+/// type: properties, navigations, complex properties, the fields EF Core uses for them, and which properties are stored
+/// through a value conversion.
 /// The generator then classifies members exactly instead of inferring it from names (entities from another assembly,
 /// converted types). It is written by <c>dotnet ef migrations add</c> and <c>remove</c>
 /// (<see cref="ReadonlyModelDesignTimeServices"/>), or by <see cref="Write(DbContext, string)"/>.
@@ -87,6 +88,32 @@ public static class ReadonlyModelManifest
             }
 
             writer.WriteEndArray();
+
+            // Complex types are not entity types: their members, nested complex properties included, are listed apart.
+            var complexTypes = model.GetEntityTypes().SelectMany(ComplexTypes)
+                .GroupBy(complexType => complexType.ClrType)
+                .OrderBy(group => TypeName(group.Key), StringComparer.Ordinal)
+                .ToList();
+            if (complexTypes.Count > 0)
+            {
+                writer.WriteStartArray("complexTypes");
+                foreach (var group in complexTypes)
+                {
+                    writer.WriteStartObject();
+                    writer.WriteString("clrType", TypeName(group.Key));
+                    writer.WriteStartArray("members");
+                    foreach (var member in group.SelectMany(Members).Distinct())
+                    {
+                        Write(writer, member);
+                    }
+
+                    writer.WriteEndArray();
+                    writer.WriteEndObject();
+                }
+
+                writer.WriteEndArray();
+            }
+
             writer.WriteEndObject();
         }
 
@@ -96,16 +123,25 @@ public static class ReadonlyModelManifest
     private sealed record Member(string Name, string Kind, string? DeclaringType, bool FieldOnly, string? Field, string ClrType, bool Converted,
         string? Target, bool Collection);
 
-    private static IEnumerable<Member> Members(IEntityType entityType)
+    /// <summary>The complex types of the complex properties of a type, nested ones included.</summary>
+    private static IEnumerable<IComplexType> ComplexTypes(ITypeBase type) =>
+        type.GetDeclaredComplexProperties().SelectMany(complexProperty => ComplexTypes(complexProperty.ComplexType).Prepend(complexProperty.ComplexType));
+
+    private static IEnumerable<Member> Members(ITypeBase type)
     {
-        foreach (var property in entityType.GetDeclaredProperties().Where(property => !property.IsShadowProperty()))
+        foreach (var property in type.GetDeclaredProperties().Where(property => !property.IsShadowProperty()))
         {
             yield return Describe("property", property, property.ClrType, IsConverted(property));
         }
 
-        foreach (var complexProperty in entityType.GetDeclaredComplexProperties())
+        foreach (var complexProperty in type.GetDeclaredComplexProperties())
         {
             yield return Describe("complex", complexProperty, complexProperty.ClrType, converted: false);
+        }
+
+        if (type is not IEntityType entityType)
+        {
+            yield break;
         }
 
         foreach (var navigation in entityType.GetDeclaredNavigations().Where(navigation => !navigation.IsShadowProperty()))

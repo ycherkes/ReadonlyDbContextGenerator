@@ -36,6 +36,7 @@ internal sealed class ModelManifest
     /// <summary>The metadata name of the context the manifest describes.</summary>
     public string Context { get; }
 
+    /// <summary>The entity types and, with <see cref="ManifestEntityType.IsComplex"/>, the complex types of the model.</summary>
     public IReadOnlyList<ManifestEntityType> EntityTypes { get; }
 
     public static bool IsManifest(string path) => path.EndsWith(FileSuffix, StringComparison.OrdinalIgnoreCase);
@@ -73,11 +74,12 @@ internal sealed class ModelManifest
         }
 
         var entityTypes = new List<ManifestEntityType>();
-        foreach (var item in Array(document, "entityTypes"))
+        foreach (var (item, complex) in Array(document, "entityTypes").Select(item => (item, false))
+                     .Concat(Array(document, "complexTypes").Select(item => (item, true))))
         {
             if (item is not Dictionary<string, object> entityType || String(entityType, "clrType") is not { } clrType)
             {
-                return Invalid(path, "an entity type has no 'clrType'");
+                return Invalid(path, complex ? "a complex type has no 'clrType'" : "an entity type has no 'clrType'");
             }
 
             var members = new List<ManifestMember>();
@@ -98,7 +100,7 @@ internal sealed class ModelManifest
                     Bool(member, "fieldOnly")));
             }
 
-            entityTypes.Add(new ManifestEntityType(clrType, members));
+            entityTypes.Add(new ManifestEntityType(clrType, members, complex));
         }
 
         return new ModelManifest(path, null, contextName, entityTypes);
@@ -325,10 +327,13 @@ internal sealed class ModelManifest
     }
 }
 
-internal sealed class ManifestEntityType(string clrType, IReadOnlyList<ManifestMember> members)
+internal sealed class ManifestEntityType(string clrType, IReadOnlyList<ManifestMember> members, bool isComplex)
 {
     public string ClrType { get; } = clrType;
     public IReadOnlyList<ManifestMember> Members { get; } = members;
+
+    /// <summary>A complex type (<c>ComplexProperty</c>), not an entity type: only its members are used.</summary>
+    public bool IsComplex { get; } = isComplex;
 }
 
 /// <param name="kind">property, complex, navigation or skipNavigation.</param>
@@ -416,7 +421,8 @@ internal sealed class ModelManifestSet
     }
 
     /// <summary>Metadata names of the CLR types of entity types (owned types included).</summary>
-    public IEnumerable<string> EntityTypeNames => Manifests.SelectMany(manifest => manifest.EntityTypes).Select(entityType => entityType.ClrType).Distinct();
+    public IEnumerable<string> EntityTypeNames => Manifests.SelectMany(manifest => manifest.EntityTypes)
+        .Where(entityType => !entityType.IsComplex).Select(entityType => entityType.ClrType).Distinct();
 
     /// <summary>Metadata names of the CLR types of properties stored through a value conversion.</summary>
     public IEnumerable<string> ConvertedTypeNames => _members.Values.Where(member => member.Converted && member.ClrType != null).Select(member => member.ClrType).Distinct();
@@ -445,7 +451,7 @@ internal sealed class ModelManifestSet
         {
             if (allMembers.GetTypeByMetadataName(entityType.ClrType) == null)
             {
-                return $"entity type '{entityType.ClrType}' does not exist";
+                return $"{(entityType.IsComplex ? "complex" : "entity")} type '{entityType.ClrType}' does not exist";
             }
 
             foreach (var member in entityType.Members)

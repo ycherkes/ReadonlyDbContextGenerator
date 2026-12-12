@@ -122,7 +122,7 @@ dotnet add package ReadonlyDbContextGenerator.Design
 dotnet ef migrations add AddOrders
 ```
 
-Every `dotnet ef migrations add` and `remove` then also writes `{Namespace}.{Context}.readonlymodel.json` to the project directory of the context. Commit it with the migration. The manifest lists, for every entity type, the properties, navigations and complex properties EF Core maps, the fields it uses for them (`HasField("items")`) and which properties are stored through a value conversion. The generator reads it as an additional file (the package adds `*.readonlymodel.json` to `AdditionalFiles`) and uses it for:
+Every `dotnet ef migrations add` and `remove` then also writes `{Namespace}.{Context}.readonlymodel.json` to the project directory of the context. Commit it with the migration. The manifest lists, for every entity type and complex type, the properties, navigations and complex properties EF Core maps, the fields it uses for them (`HasField("items")`) and which properties are stored through a value conversion. The generator reads it as an additional file (the package adds `*.readonlymodel.json` to `AdditionalFiles`) and uses it for:
 
 - the fields behind properties of entities from other assemblies, also when their names follow no EF Core convention and are configured where the generator does not look (a base context, a convention, a name that is not a constant);
 - types stored through a value conversion configured where the generator does not look (a base context, a convention in another assembly);

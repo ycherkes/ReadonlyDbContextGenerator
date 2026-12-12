@@ -10,6 +10,7 @@ Optional EF model manifest (DDD stage 4.3 of DDD_READINESS_PLAN.md).
 - **The generator registers the design-time services** with `[assembly: DesignTimeServicesReference(...)]` in projects that reference the Design package.
 - **New warnings.** `RDCTX006`: a manifest names a context, type, property or field that does not exist, so it is out of date and not used. `RDCTX007`: a manifest cannot be read (invalid JSON, unsupported format version). `RDCTX009`: manifests of two contexts, or two ownerships of one owned type, map a member to different fields; readonly entities are shared, so the member falls back to naming conventions.
 - Owned types used by several ownerships (`Billing` and `Shipping` of type `Address`) are in the manifest, merged per CLR type.
+- Complex types (`ComplexProperty`), nested ones included, are listed in a separate `complexTypes` array: their fields and conversions are used, but they are not counted as entity types.
 - Fields declared by a base class of the member's type (a protected field behind a property of a derived entity) are found.
 - Store names convention sources are emitted after the context interface (stable order of generated files).
 - Tests: `ModelManifestTests` writes the manifest from a real model and reads data through the readonly context it enables; `DesignTests` runs EF Core's design-time services and checks that saving a migration writes the manifest.

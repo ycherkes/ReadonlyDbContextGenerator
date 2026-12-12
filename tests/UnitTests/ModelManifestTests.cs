@@ -81,6 +81,21 @@ public class ModelManifestTests
                 public Address Shipping { get; private set; } = null!;
             }
 
+            public class Location
+            {
+                private string cityValue = "";
+                private Location() { }
+                public Location(string city) { cityValue = city; }
+                public string City => cityValue;
+            }
+
+            public class Warehouse : Entity
+            {
+                private Warehouse() { }
+                public Warehouse(string city) { Site = new Location(city); }
+                public Location Site { get; private set; } = null!;
+            }
+
             public class Customer
             {
                 private Customer() { }
@@ -107,10 +122,12 @@ public class ModelManifestTests
                 public DbSet<Order> Orders { get; set; } = null!;
                 public DbSet<Basket> Baskets { get; set; } = null!;
                 public DbSet<Profile> Profiles { get; set; } = null!;
+                public DbSet<Warehouse> Warehouses { get; set; } = null!;
                 protected override void OnModelCreating(ModelBuilder b)
                 {
                     b.Entity<Profile>().OwnsOne(p => p.Billing, a => a.Property(x => x.Street).HasField(Fields.Street));
                     b.Entity<Profile>().OwnsOne(p => p.Shipping, a => a.Property(x => x.Street).HasField(Fields.Street));
+                    b.Entity<Warehouse>().ComplexProperty(w => w.Site, l => l.Property(x => x.City).HasField(Fields.City));
                     b.Entity<Order>().HasMany(o => o.Lines).WithOne().HasForeignKey("OrderId");
                     b.Entity<Order>().Navigation(o => o.Lines).HasField(Fields.Items);
                     b.Entity<Basket>().HasMany(o => o.Lines).WithOne().HasForeignKey("BasketId");
@@ -123,6 +140,7 @@ public class ModelManifestTests
                 public static readonly string Items = "items";
                 public static readonly string LineItems = "lineItems";
                 public static readonly string Street = "streetValue";
+                public static readonly string City = "cityValue";
             }
 
             public static class Seed
@@ -138,6 +156,7 @@ public class ModelManifestTests
                     basket.Add("Z");
                     context.Add(basket);
                     context.Add(new Profile("Bill St", "Ship St"));
+                    context.Add(new Warehouse("Kyiv"));
                     context.SaveChanges();
                 }
             }
@@ -168,6 +187,8 @@ public class ModelManifestTests
         Assert.Contains("\"field\": \"items\"", manifest);
         Assert.Contains("\"declaringType\": \"Shop.Domain.Entity\"", manifest);
         Assert.Contains("\"field\": \"<Id>k__BackingField\"", manifest);
+        Assert.Contains("\"complexTypes\": [", manifest);
+        Assert.Contains("\"field\": \"cityValue\"", manifest);
 
         // Read side: the generator reads the manifest.
         var (result, output) = Generate(Infrastructure, "ManifestShopInfrastructure", ("ShopContext.readonlymodel.json", manifest));
@@ -175,6 +196,7 @@ public class ModelManifestTests
         Assert.Contains("Lines => items;", result.GeneratedSource("ReadOnlyOrder.g.cs"));
         Assert.Contains("Lines => lineItems;", result.GeneratedSource("ReadOnlyBasket.g.cs"));
         Assert.Contains("Street => streetValue;", result.GeneratedSource("ReadOnlyAddress.g.cs"));
+        Assert.Contains("City => cityValue;", result.GeneratedSource("ReadOnlyLocation.g.cs"));
         Assert.DoesNotContain(result.Diagnostics, d => d.Id == "RDCTX004");
 
         var probe = GeneratorHarness.Parse("""
@@ -191,14 +213,15 @@ public class ModelManifestTests
                     using var context = new ReadOnlyShopContext();
                     return string.Join(",", context.Orders.Include(o => o.Lines).AsEnumerable().SelectMany(o => o.Lines.Select(l => o.Number + ":" + l.Sku))
                         .Concat(context.Baskets.Include(b => b.Lines).AsEnumerable().SelectMany(b => b.Lines.Select(l => b.Owner + ":" + l.Sku)))
-                        .Concat(context.Profiles.AsEnumerable().Select(p => p.Billing.Street + "/" + p.Shipping.Street)).OrderBy(x => x));
+                        .Concat(context.Profiles.AsEnumerable().Select(p => p.Billing.Street + "/" + p.Shipping.Street))
+                        .Concat(context.Warehouses.AsEnumerable().Select(w => "W:" + w.Site.City)).OrderBy(x => x));
                 }
             }
             """);
         var readSide = Assembly.Load(Emit(output.AddSyntaxTrees(probe)));
         var read = readSide.GetType("Probe", throwOnError: true)!.GetMethod("Read")!.Invoke(null, [connection]);
 
-        Assert.Equal("A-1:X,A-1:Y,ann:Z,Bill St/Ship St", read);
+        Assert.Equal("A-1:X,A-1:Y,ann:Z,Bill St/Ship St,W:Kyiv", read);
         GC.KeepAlive(domain);
     }
 
@@ -206,7 +229,7 @@ public class ModelManifestTests
     public void HasFieldWithAConstantNameIsUsedWithoutAManifest()
     {
         var infrastructure = Infrastructure.Replace("HasField(Fields.Items)", "HasField(\"items\")").Replace("HasField(Fields.LineItems)", "HasField(\"lineItems\")")
-            .Replace("HasField(Fields.Street)", "HasField(\"streetValue\")");
+            .Replace("HasField(Fields.Street)", "HasField(\"streetValue\")").Replace("HasField(Fields.City)", "HasField(\"cityValue\")");
 
         var (result, _) = Generate(infrastructure, "ConstantHasField");
 
