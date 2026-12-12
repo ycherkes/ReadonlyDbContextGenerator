@@ -162,8 +162,20 @@ internal sealed class ExternalEntityEmitter
         {
             if (isCollectionNavigation)
             {
-                var value = IsReadOnlyCollection(backingField.Type) ? Escape(backingField.Name) : $"({propertyType}){Escape(backingField.Name)}";
-                return $"{accessibility} {propertyType} {name} => {value};";
+                if (IsReadOnlyCollection(backingField.Type))
+                {
+                    return $"{accessibility} {propertyType} {name} => {Escape(backingField.Name)};";
+                }
+
+                // A collection that is not read-only (Bag<T> : ICollection<T>) cannot be cast to IReadOnlyCollection<T>:
+                // the property keeps its own type, with readonly elements.
+                if (_allMembersCompilation.Value.HasImplicitConversion(backingField.Type, property.Type))
+                {
+                    return $"{accessibility} {Render(property.Type)} {name} => {Escape(backingField.Name)};";
+                }
+
+                // The original casts as well (IReadOnlyCollection<T> Lines => (IReadOnlyCollection<T>)_lines).
+                return $"{accessibility} {propertyType} {name} => ({propertyType}){Escape(backingField.Name)};";
             }
 
             // The field converts to the property type (List<IDomainEvent> to IReadOnlyCollection<IDomainEvent>).

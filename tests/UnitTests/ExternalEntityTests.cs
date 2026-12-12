@@ -462,6 +462,51 @@ public class ExternalEntityTests
     }
 
     [Fact]
+    public void CustomCollectionFieldsKeepACompatiblePropertyType()
+    {
+        var domain = """
+            using System.Collections;
+            using System.Collections.Generic;
+
+            namespace Shop.Domain
+            {
+                public class Bag<T> : ICollection<T>
+                {
+                    private readonly List<T> items = new();
+                    public int Count => items.Count;
+                    public bool IsReadOnly => false;
+                    public void Add(T item) => items.Add(item);
+                    public void Clear() => items.Clear();
+                    public bool Contains(T item) => items.Contains(item);
+                    public void CopyTo(T[] array, int index) => items.CopyTo(array, index);
+                    public bool Remove(T item) => items.Remove(item);
+                    public IEnumerator<T> GetEnumerator() => items.GetEnumerator();
+                    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+                }
+
+                public class OrderLine
+                {
+                    private OrderLine() { }
+                    public int Id { get; private set; }
+                }
+
+                public class Order
+                {
+                    private readonly Bag<OrderLine> _lines = new();
+                    private Order() { }
+                    public int Id { get; private set; }
+                    public ICollection<OrderLine> Lines => _lines;
+                }
+            }
+            """;
+
+        var (result, _) = Generate(Context(), domainSource: domain);
+
+        var order = result.GeneratedSource("ReadOnlyOrder.g.cs");
+        Assert.True(order.Contains("public global::System.Collections.Generic.ICollection<ReadOnlyOrderLine> Lines => _lines;"), order);
+    }
+
+    [Fact]
     public void MembersTheUserDeclaresInAPartialReadonlyTypeAreNotGenerated()
     {
         var userPart = """
