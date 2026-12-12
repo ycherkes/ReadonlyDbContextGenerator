@@ -442,6 +442,18 @@ internal sealed class ExternalEntityEmitter
         return null;
     }
 
+    private static readonly HashSet<string> MemberByNameMethods = new(StringComparer.Ordinal)
+    {
+        "Property", "Navigation", "HasOne", "HasMany", "OwnsOne", "OwnsMany", "ComplexProperty", "PrimitiveCollection", "Ignore",
+    };
+
+    /// <summary>The string argument of an EF builder call that names a member of the configured entity.</summary>
+    private static IOperation MemberName(IInvocationOperation invocation)
+        => MemberByNameMethods.Contains(invocation.TargetMethod.Name)
+           && invocation.TargetMethod.ContainingNamespace?.ToDisplayString().StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal) == true
+            ? invocation.Arguments.Select(a => a.Value).FirstOrDefault(v => v.ConstantValue is { HasValue: true, Value: string })
+            : null;
+
     /// <summary>Members of entities from other assemblies that readonly contexts and configurations reference.</summary>
     private Dictionary<string, Location> FindReferencedExternalMembers(IEnumerable<SyntaxNode> syntaxNodes)
     {
@@ -451,12 +463,20 @@ internal sealed class ExternalEntityEmitter
             var semanticModel = _compilation.GetSemanticModel(syntax.SyntaxTree);
             foreach (var operation in MemberTransferPlan.Operations(syntax, semanticModel).SelectMany(o => o.DescendantsAndSelf()))
             {
-                if (operation is IPropertyReferenceOperation reference && IsExternal(reference.Property.ContainingType))
+                var (property, referenceSyntax) = operation switch
                 {
-                    var key = $"{GetFullMetadataName(reference.Property.ContainingType.OriginalDefinition)}.{reference.Property.Name}";
+                    IPropertyReferenceOperation reference => (reference.Property, reference.Syntax),
+                    // Property("Gross"), Ignore("Gross"): a member named by a string is referenced too.
+                    IInvocationOperation invocation when MemberName(invocation) is { } name => (ConfiguredProperty(invocation), name.Syntax),
+                    _ => (null, null),
+                };
+
+                if (property != null && IsExternal(property.ContainingType))
+                {
+                    var key = $"{GetFullMetadataName(property.ContainingType.OriginalDefinition)}.{property.Name}";
                     if (!result.ContainsKey(key))
                     {
-                        result[key] = operation.Syntax.GetLocation();
+                        result[key] = referenceSyntax!.GetLocation();
                     }
                 }
             }
