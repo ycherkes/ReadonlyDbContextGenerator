@@ -263,6 +263,31 @@ public class ExternalEntityTests
     }
 
     [Fact]
+    public void SettablePropertiesOverAFieldKeepTheirSetterAsInit()
+    {
+        var domain = """
+            namespace Shop.Domain
+            {
+                public class Order
+                {
+                    private string _name = "";
+                    private readonly int _rank;
+                    private Order() { }
+                    public int Id { get; private set; }
+                    public string Name { get => _name; private set => _name = value; }
+                    public int Rank { get => _rank; init => _rank = value; }
+                }
+            }
+            """;
+
+        var (result, _) = Generate(Context(), domainSource: domain);
+
+        var order = result.GeneratedSource("ReadOnlyOrder.g.cs");
+        Assert.True(order.Contains("public string Name { get => _name; private init => _name = value; }"), order);
+        Assert.True(order.Contains("public int Rank { get => _rank; init => _rank = value; }"), order);
+    }
+
+    [Fact]
     public void MembersTheUserDeclaresInAPartialReadonlyTypeAreNotGenerated()
     {
         var userPart = """
