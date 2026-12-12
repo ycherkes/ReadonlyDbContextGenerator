@@ -194,10 +194,11 @@ internal sealed class ExternalEntityEmitter
     /// <summary>A non-private field of a generated base type, which the readonly base type keeps.</summary>
     private IFieldSymbol FindInheritedField(INamedTypeSymbol type, string name)
     {
+        // The type is read with all members, so its base types are too, constructed with their type arguments
+        // (Document<string>._number is a string, not a T).
         for (var baseType = type.BaseType; baseType != null && TryGetReadonlyName(baseType, out _); baseType = baseType.BaseType)
         {
-            var view = _allMembersCompilation.Value.GetTypeByMetadataName(GetFullMetadataName(baseType.OriginalDefinition)) ?? baseType;
-            if (view.GetMembers(name).OfType<IFieldSymbol>().FirstOrDefault() is { } field)
+            if (baseType.GetMembers(name).OfType<IFieldSymbol>().FirstOrDefault() is { } field)
             {
                 return field.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Private ? null : field;
             }

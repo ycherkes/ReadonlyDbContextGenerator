@@ -225,6 +225,33 @@ public class ExternalEntityTests
     }
 
     [Fact]
+    public void BackingFieldsConfiguredExplicitlyAreFoundInGenericBaseTypes()
+    {
+        var domain = """
+            namespace Shop.Domain
+            {
+                public abstract class Document<T>
+                {
+                    protected T _number = default!;
+                    public int Id { get; private set; }
+                }
+
+                public class Order : Document<string>
+                {
+                    private Order() { }
+                    public string Number => _number;
+                }
+            }
+            """;
+
+        var (result, _) = Generate(Context("b.Entity<Order>().Property(o => o.Number).HasField(\"_number\");"), domainSource: domain);
+
+        var order = result.GeneratedSource("ReadOnlyOrder.g.cs");
+        Assert.True(order.Contains("public string Number => _number;"), order);
+        Assert.DoesNotContain(result.Diagnostics, d => d.Id == "RDCTX004");
+    }
+
+    [Fact]
     public void ConversionsConfiguredForANonGenericPropertiesTypeKeepTheType()
     {
         var domain = """
