@@ -88,6 +88,7 @@ internal sealed class ExternalEntityEmitter
         foreach (var field in fields.Where(field => !field.Name.StartsWith("<", StringComparison.Ordinal) && !userMembers.Contains(field.Name)))
         {
             var initializer = field.IsReadOnly && IsConstructibleCollection(field.Type) ? " = new()" : string.Empty;
+            members.Append(Attributes(field.GetAttributes(), "    "));
             members.AppendLine($"    {Accessibility(field.DeclaredAccessibility)} {(field.IsReadOnly ? "readonly " : "")}{Render(field.Type)} {Escape(field.Name)}{initializer};");
         }
 
@@ -401,7 +402,7 @@ internal sealed class ExternalEntityEmitter
     }
 
     /// <summary>The property a builder call configures: by lambda (<c>o =&gt; o.Lines</c>) or by name (<c>"Lines"</c>).</summary>
-    private static IPropertySymbol ConfiguredProperty(IInvocationOperation invocation)
+    internal static IPropertySymbol ConfiguredProperty(IInvocationOperation invocation)
     {
         foreach (var argument in invocation.Arguments)
         {
