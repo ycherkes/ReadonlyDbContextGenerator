@@ -315,6 +315,41 @@ public class ExternalEntityTests
     }
 
     [Fact]
+    public void MembersOfADomainWithoutNullableAnnotationsStayOblivious()
+    {
+        var domain = """
+            #nullable disable
+            using System.Collections.Generic;
+
+            namespace Shop.Domain
+            {
+                public class OrderLine
+                {
+                    private OrderLine() { }
+                    public int Id { get; private set; }
+                }
+
+                public class Order
+                {
+                    private readonly List<OrderLine> _lines = new();
+                    private string _code;
+                    private Order() { }
+                    public int Id { get; private set; }
+                    public string Note { get; private set; }
+                    public IReadOnlyCollection<OrderLine> Lines => _lines;
+                }
+            }
+            """;
+
+        var (_, output) = Generate(Context("b.Entity<Order>().Property<string>(\"_code\");"), domainSource: domain);
+
+        var order = output.GetTypeByMetadataName("Shop.Generated.ReadOnlyOrder")!;
+        Assert.Equal(NullableAnnotation.None, order.GetMembers("Note").OfType<IPropertySymbol>().Single().NullableAnnotation);
+        Assert.Equal(NullableAnnotation.None, order.GetMembers("_code").OfType<IFieldSymbol>().Single().NullableAnnotation);
+        Assert.Equal(NullableAnnotation.NotAnnotated, order.GetMembers("Id").OfType<IPropertySymbol>().Single().NullableAnnotation);
+    }
+
+    [Fact]
     public void MembersTheUserDeclaresInAPartialReadonlyTypeAreNotGenerated()
     {
         var userPart = """
