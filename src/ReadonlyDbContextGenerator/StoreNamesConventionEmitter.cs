@@ -190,13 +190,14 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                {");
             builder.AppendLine("                    // Shadow properties that EF Core created (foreign keys named after the principal type; a name given in");
             builder.AppendLine("                    // HasForeignKey(\"...\") is explicit) and columns that EF Core renames in");
-            builder.AppendLine("                    // the table, e.g. prefixes with the type name to resolve a clash between TPH siblings. A key of a type");
-            builder.AppendLine("                    // that shares the table of its owner maps to the owner's column, which has no readonly type name.");
+            builder.AppendLine("                    // the table, e.g. prefixes with the type name to resolve a clash between TPH siblings.");
             builder.AppendLine("                    var store = global::Microsoft.EntityFrameworkCore.Metadata.StoreObjectIdentifier.Create(entityType, global::Microsoft.EntityFrameworkCore.Metadata.StoreObjectType.Table);");
             builder.AppendLine("                    foreach (var property in entityType.GetDeclaredProperties())");
             builder.AppendLine("                    {");
             builder.AppendLine("                        if (IsByConvention(property.GetColumnNameConfigurationSource())");
             builder.AppendLine("                            && (store == null || IsByConvention(property.FindOverrides(store.Value)?.GetColumnNameConfigurationSource()))");
+            builder.AppendLine("                            // A key column shared with the owner (table splitting) follows the owner's property, explicit or restored.");
+            builder.AppendLine("                            && (store == null || property.FindSharedStoreObjectRootProperty(store.Value) is not { } root || root == property)");
             builder.AppendLine("                            && (store == null ? property.GetColumnName() : property.GetColumnName(store.Value)) is { } column");
             builder.AppendLine("                            && ((property.IsShadowProperty() && IsByConvention(property.GetConfigurationSource())) || column != property.Name)");
             builder.AppendLine("                            && OriginalColumn(entityType, property, column) is { } originalColumn)");
