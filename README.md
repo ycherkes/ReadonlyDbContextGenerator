@@ -86,7 +86,7 @@ Not supported yet: TPH hierarchies whose derived types have no `DbSet`, and chil
 Entities may be declared in another project than the `DbContext`, such as a Clean Architecture `Domain` project. The generator has no source for them, so their readonly counterparts are built from the referenced assembly's metadata:
 
 - stored properties keep their accessors (setters become `init`), nullability and EF Core or data-annotation attributes ([Key], [MaxLength], [Owned], ...);
-- encapsulated collections become `IReadOnlyCollection<ReadOnlyX>` over their backing field (`_lines`), and private fields are kept for `HasField` and `Property("_x")`;
+- encapsulated collections become `IReadOnlyCollection<ReadOnlyX>` over their backing field: one EF Core finds by convention (`_lines`) or one configured with `HasField("_items")` or `[BackingField]`; private fields are kept for `HasField` and `Property("_x")`;
 - base classes such as `Entity<TId>` are generated as well, and converted types (ids, smart enums) keep their original type;
 - behaviour is not: method and computed-property bodies exist only as IL. A computed property that the readonly context or a configuration references (for example `Ignore(o => o.Gross)`) gets a getter that throws `NotSupportedException`, reported with warning `RDCTX004`.
 

@@ -39,9 +39,9 @@ public class ExternalEntityTests
         }
         """;
 
-    private static (GeneratorRunResult Result, Compilation Output) Generate(string infrastructure, bool referenceAssembly = false)
+    private static (GeneratorRunResult Result, Compilation Output) Generate(string infrastructure, bool referenceAssembly = false, string domainSource = Domain)
     {
-        var domain = GeneratorHarness.CreateCompilation("ShopDomain", GeneratorHarness.Parse(Domain));
+        var domain = GeneratorHarness.CreateCompilation("ShopDomain", GeneratorHarness.Parse(domainSource));
         using var image = new MemoryStream();
         var emit = domain.Emit(image, options: referenceAssembly ? new Microsoft.CodeAnalysis.Emit.EmitOptions(metadataOnly: true, includePrivateMembers: false) : null);
         Assert.True(emit.Success, string.Join(Environment.NewLine, emit.Diagnostics));
@@ -94,7 +94,7 @@ public class ExternalEntityTests
         Assert.DoesNotContain(result.Diagnostics, d => d.Id == "RDCTX001");
         var order = result.GeneratedSource("ReadOnlyOrder.g.cs");
         Assert.Contains("public partial class ReadOnlyOrder", order);
-        Assert.Contains("private ReadOnlyOrder() { }", order);
+        Assert.Contains("protected ReadOnlyOrder() { }", order);
         Assert.Contains("public int Id { get; private init; }", order);
         Assert.Contains("[global::System.ComponentModel.DataAnnotations.MaxLengthAttribute(20)]", order);
         Assert.Contains("public string? Note { get; init; }", order);
@@ -136,6 +136,92 @@ public class ExternalEntityTests
         Assert.DoesNotContain(result.Diagnostics, d => d.Id == "RDCTX004");
         Assert.DoesNotContain("Gross", result.GeneratedSource("ReadOnlyOrder.g.cs"));
         Assert.Single(output.GetTypeByMetadataName("Shop.Generated.ReadOnlyOrder")!.GetMembers("Gross"));
+    }
+
+    [Fact]
+    public void DerivedEntitiesCanCallTheConstructorOfANonAbstractBaseEntity()
+    {
+        var domain = """
+            namespace Shop.Domain
+            {
+                public class Entity
+                {
+                    public int Id { get; protected set; }
+                }
+
+                public class Order : Entity
+                {
+                    public string Number { get; private set; } = "";
+                }
+
+                public sealed class Refund : Entity
+                {
+                    public decimal Amount { get; private set; }
+                }
+            }
+            """;
+        var context = """
+            using Microsoft.EntityFrameworkCore;
+            using Shop.Domain;
+
+            namespace Shop.Infrastructure
+            {
+                public class ShopContext : DbContext
+                {
+                    public DbSet<Order> Orders { get; set; } = null!;
+                    public DbSet<Refund> Refunds { get; set; } = null!;
+                }
+            }
+            """;
+
+        var (result, _) = Generate(context, domainSource: domain);
+
+        Assert.Contains("protected ReadOnlyEntity() { }", result.GeneratedSource("ReadOnlyEntity.g.cs"));
+        Assert.Contains("protected ReadOnlyOrder() { }", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+        Assert.Contains("private ReadOnlyRefund() { }", result.GeneratedSource("ReadOnlyRefund.g.cs"));
+    }
+
+    [Fact]
+    public void BackingFieldsConfiguredExplicitlyAreUsed()
+    {
+        var domain = """
+            using System.Collections.Generic;
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Shop.Domain
+            {
+                public class OrderLine
+                {
+                    private OrderLine() { }
+                    public int Id { get; private set; }
+                }
+
+                public class Order
+                {
+                    private readonly List<OrderLine> _items = new();
+                    private readonly List<OrderLine> _history = new();
+                    private string numberValue = "";
+                    private Order() { }
+                    public int Id { get; private set; }
+                    public IReadOnlyCollection<OrderLine> Lines => _items;
+                    [BackingField(nameof(_history))]
+                    public IReadOnlyCollection<OrderLine> History => _history;
+                    public string Number => numberValue;
+                }
+            }
+            """;
+
+        var (result, _) = Generate(Context("""
+            b.Entity<Order>().Navigation(o => o.Lines).HasField("_items");
+            b.Entity<Order>().HasMany(o => o.History).WithOne().HasForeignKey("HistoryOrderId");
+            b.Entity<Order>().Property(o => o.Number).HasField("numberValue");
+            """), domainSource: domain);
+
+        var order = result.GeneratedSource("ReadOnlyOrder.g.cs");
+        Assert.Contains("IReadOnlyCollection<ReadOnlyOrderLine> Lines => _items;", order);
+        Assert.Contains("IReadOnlyCollection<ReadOnlyOrderLine> History => _history;", order);
+        Assert.Contains("public string Number => numberValue;", order);
+        Assert.DoesNotContain(result.Diagnostics, d => d.Id == "RDCTX004");
     }
 
     [Fact]
