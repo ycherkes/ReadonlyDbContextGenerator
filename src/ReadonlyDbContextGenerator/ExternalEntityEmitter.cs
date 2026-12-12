@@ -148,7 +148,7 @@ internal sealed class ExternalEntityEmitter
         // A property over a field configured explicitly (HasField, [BackingField]) or one EF Core finds by convention
         // (_lines, _Lines, m_lines, m_Lines, lines).
         var backingField = ConfiguredField(type, property) is { } configuredField
-            ? fields.FirstOrDefault(f => f.Name == configuredField)
+            ? fields.FirstOrDefault(f => f.Name == configuredField) ?? FindInheritedField(type, configuredField)
             : null;
         backingField ??= BackingFieldCandidates(property.Name).Select(candidate => fields.FirstOrDefault(f => f.Name == candidate)).FirstOrDefault(f => f != null);
         if (backingField != null)
@@ -179,6 +179,21 @@ internal sealed class ExternalEntityEmitter
                 $"{type.ToDisplayString()}.{property.Name}", readonlyName,
                 $"Its getter in '{readonlyName}' throws NotSupportedException; declare the property in a partial '{readonlyName}' in this project to give it a body."));
             return $"{accessibility} {propertyType} {name} => throw new global::System.NotSupportedException(\"'{type.Name}.{property.Name}' is computed in another assembly; declare it in a partial {readonlyName} to give it a body (see warning RDCTX004).\");";
+        }
+
+        return null;
+    }
+
+    /// <summary>A non-private field of a generated base type, which the readonly base type keeps.</summary>
+    private IFieldSymbol FindInheritedField(INamedTypeSymbol type, string name)
+    {
+        for (var baseType = type.BaseType; baseType != null && TryGetReadonlyName(baseType, out _); baseType = baseType.BaseType)
+        {
+            var view = _allMembersCompilation.Value.GetTypeByMetadataName(GetFullMetadataName(baseType.OriginalDefinition)) ?? baseType;
+            if (view.GetMembers(name).OfType<IFieldSymbol>().FirstOrDefault() is { } field)
+            {
+                return field.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Private ? null : field;
+            }
         }
 
         return null;
