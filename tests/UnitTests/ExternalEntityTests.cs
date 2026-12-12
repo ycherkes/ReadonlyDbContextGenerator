@@ -225,6 +225,38 @@ public class ExternalEntityTests
     }
 
     [Fact]
+    public void EntityTypeConfigurationAttributesOfEntitiesFromOtherAssembliesAreReportedNotCopied()
+    {
+        // The configuration configures Order; EF Core rejects it on ReadOnlyOrder when it builds the model.
+        var domain = """
+            using Microsoft.EntityFrameworkCore;
+            using Microsoft.EntityFrameworkCore.Metadata.Builders;
+
+            namespace Shop.Domain
+            {
+                [EntityTypeConfiguration(typeof(OrderConfiguration))]
+                public class Order
+                {
+                    public int Id { get; private set; }
+                    public string Number { get; private set; } = "";
+                }
+
+                public sealed class OrderConfiguration : IEntityTypeConfiguration<Order>
+                {
+                    public void Configure(EntityTypeBuilder<Order> builder) => builder.Property(o => o.Number).HasMaxLength(20);
+                }
+            }
+            """;
+
+        var (result, _) = Generate(Context(), domainSource: domain);
+
+        Assert.DoesNotContain("EntityTypeConfiguration", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+        var warning = Assert.Single(result.Diagnostics, d => d.Id == "RDCTX010");
+        Assert.Contains("'Shop.Domain.OrderConfiguration'", warning.GetMessage());
+        Assert.Contains("'ReadOnlyOrder'", warning.GetMessage());
+    }
+
+    [Fact]
     public void StaticMembersOfEntitiesFromOtherAssembliesKeepTheirType()
     {
         var (result, _) = Generate(Context("b.Entity<Order>().Property(o => o.Number).HasMaxLength(Order.NumberLength);"));

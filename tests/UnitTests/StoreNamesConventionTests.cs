@@ -44,6 +44,18 @@ namespace UnitTests
         public StoreLabel? ReadOnlyStoreLabel { get; set; }
     }
 
+    public sealed class StoreSeat
+    {
+        public int Row { get; set; }
+    }
+
+    /// <summary>An owner on an explicitly named table that looks like a readonly type name, with a type in its table.</summary>
+    public sealed class StoreTicket
+    {
+        public int Id { get; set; }
+        public StoreSeat Seat { get; set; } = new();
+    }
+
     public sealed class StoreBook
     {
         public int Id { get; set; }
@@ -84,6 +96,12 @@ namespace UnitTests
             modelBuilder.Entity<StoreCustomer>().OwnsOne(c => c.ReadOnlyStoreAddress);
             modelBuilder.Entity<StoreBook>().ToTable("Books", t => t.Property(b => b.Title).HasColumnName("ReadOnlyStoreBookTitle"));
             modelBuilder.Entity<StoreAccount>().HasKey(a => a.ReadOnlyStoreAccountId);
+            modelBuilder.Entity<StoreTicket>().ToTable("ReadOnlyStoreTicket").OwnsOne(t => t.Seat);
+            modelBuilder.SharedTypeEntity<Dictionary<string, object>>("ReadOnlyStoreBook", b =>
+            {
+                b.Property<int>("Id");
+                b.Property<string>("Name");
+            });
             modelBuilder.Entity<StoreVendor>().HasKey(v => v.StoreVendorId);
             modelBuilder.Entity<StoreInvoice>().HasOne<StoreVendor>().WithMany();
             modelBuilder.Entity<StoreNote>(note =>
@@ -112,6 +130,8 @@ namespace UnitTests
             Assert.Contains("StoreCustomer.ReadOnlyStoreAddress_Street", expected);
             Assert.Contains("StoreCustomer.ReadOnlyStoreLabelId", expected);
             Assert.Contains("Books.ReadOnlyStoreBookTitle", expected);
+            Assert.Contains("ReadOnlyStoreTicket.Seat_Row", expected);
+            Assert.Contains("ReadOnlyStoreBook.Name", expected);
             Assert.Contains("StoreInvoice.AccountReadOnlyStoreAccountId", expected);
             Assert.Contains("StoreInvoice.StoreVendorId", expected);
             Assert.Equal(expected, Describe(readOnly.Model));
@@ -134,6 +154,7 @@ namespace UnitTests
                 original.Add(new StoreNote { Text = "note" });
                 original.Add(new StoreCustomer { ReadOnlyStoreAddress = new StoreAddress { Street = "Main" }, ReadOnlyStoreLabel = label });
                 original.Add(new StoreBook { Title = "Dune" });
+                original.Add(new StoreTicket { Seat = new StoreSeat { Row = 7 } });
                 var vendor = new StoreVendor();
                 original.Add(vendor);
                 var invoice = new StoreInvoice { Account = new StoreAccount() };
@@ -152,6 +173,7 @@ namespace UnitTests
             Assert.Equal("Main", customer.ReadOnlyStoreAddress.Street);
             Assert.Equal("round", customer.ReadOnlyStoreLabel?.Text);
             Assert.Equal("Dune", Assert.Single(readOnly.Set<Generated.ReadOnlyStoreBook>()).Title);
+            Assert.Equal(7, Assert.Single(readOnly.Set<Generated.ReadOnlyStoreTicket>()).Seat.Row);
             var readInvoice = Assert.Single(readOnly.Set<Generated.ReadOnlyStoreInvoice>().Include(i => i.Account));
             Assert.NotNull(readInvoice.Account);
             var vendorKey = readOnly.Model.FindEntityType(typeof(Generated.ReadOnlyStoreInvoice))!.GetForeignKeys()

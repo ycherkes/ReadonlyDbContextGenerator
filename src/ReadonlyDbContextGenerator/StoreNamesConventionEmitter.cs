@@ -162,11 +162,14 @@ internal sealed class StoreNamesConventionEmitter
         {
             builder.AppendLine();
             builder.AppendLine("                    // Tables named after a DbSet keep their name; a derived type that shares the table of its base type");
-            builder.AppendLine("                    // (TPH) follows the base type.");
+            builder.AppendLine("                    // (TPH) and an owned type that shares the table of its owner follow that type. A shared-type entity");
+            builder.AppendLine("                    // keeps the name it was given, unless it is a join entity named after its two types.");
             builder.AppendLine("                    if (IsByConvention(entityType.GetTableNameConfigurationSource())");
             builder.AppendLine("                        && entityType.GetTableName() is { } table");
             builder.AppendLine("                        && !DbSetNames.Contains(table)");
             builder.AppendLine("                        && (entityType.BaseType == null || table != entityType.BaseType.GetTableName())");
+            builder.AppendLine("                        && (entityType.FindOwnership() is not { } ownership || table != ownership.PrincipalEntityType.GetTableName())");
+            builder.AppendLine("                        && (!entityType.HasSharedClrType || entityType.FindOwnership() != null || IsJoinEntityNamedAfterItsTypes(entityType))");
             builder.AppendLine("                        && Restore(table, NavigationNames(entityType, null)) is { } originalTable)");
             builder.AppendLine("                    {");
             builder.AppendLine("                        tables.Add((entityType, originalTable));");
@@ -302,6 +305,21 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                }");
             builder.AppendLine();
             builder.AppendLine("                return Restore(property.Name, NavigationNames(entityType, property)) ?? property.Name;");
+            builder.AppendLine("            }");
+            builder.AppendLine();
+            builder.AppendLine("            /// <summary>An implicit many-to-many join entity: EF Core names it after the two types it joins (PostTag).</summary>");
+            builder.AppendLine("            private static bool IsJoinEntityNamedAfterItsTypes(global::Microsoft.EntityFrameworkCore.Metadata.IConventionEntityType entityType)");
+            builder.AppendLine("            {");
+            builder.AppendLine("                var types = new global::System.Collections.Generic.List<string>();");
+            builder.AppendLine("                foreach (var foreignKey in entityType.GetForeignKeys())");
+            builder.AppendLine("                {");
+            builder.AppendLine("                    types.Add(foreignKey.PrincipalEntityType.ShortName());");
+            builder.AppendLine("                }");
+            builder.AppendLine();
+            builder.AppendLine("                var name = entityType.Name;");
+            builder.AppendLine("                return types.Count == 2");
+            builder.AppendLine("                    && (name.StartsWith(types[0] + types[1], global::System.StringComparison.Ordinal)");
+            builder.AppendLine("                        || name.StartsWith(types[1] + types[0], global::System.StringComparison.Ordinal));");
             builder.AppendLine("            }");
             builder.AppendLine();
             builder.AppendLine("            private static string ForeignKeyPropertyName(string baseName, string keyName) =>");

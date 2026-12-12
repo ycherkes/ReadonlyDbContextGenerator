@@ -113,7 +113,8 @@ internal sealed class ExternalEntityEmitter
         source.AppendLine();
         source.AppendLine($"namespace {_namespace}");
         source.AppendLine("{");
-        source.Append(Attributes(view.GetAttributes(), "    "));
+        source.Append(Attributes(TypeAttributes(view, readonlyName, reportDiagnostic), "    "));
+        source.Append(EntityTypeConfigurationAttribute(view));
         source.AppendLine($"    {Header(view, readonlyName)}");
         source.AppendLine("    {");
         source.Append(Indent(members.ToString()));
@@ -305,6 +306,40 @@ internal sealed class ExternalEntityEmitter
         Microsoft.CodeAnalysis.Accessibility.ProtectedAndInternal => "private protected",
         _ => "private"
     };
+
+    private static bool IsEntityTypeConfigurationAttribute(AttributeData attribute) =>
+        attribute.AttributeClass is { Name: "EntityTypeConfigurationAttribute" } attributeClass
+        && attributeClass.ContainingNamespace?.ToDisplayString() == "Microsoft.EntityFrameworkCore";
+
+    /// <summary>
+    /// Attributes of the type to copy. [EntityTypeConfiguration(typeof(X))] names a configuration of the original type,
+    /// which EF Core rejects for the readonly type: it is emitted only for a configuration that has a readonly counterpart
+    /// (<see cref="EntityTypeConfigurationAttribute"/>), and reported otherwise.
+    /// </summary>
+    private IEnumerable<AttributeData> TypeAttributes(INamedTypeSymbol type, string readonlyName, Action<Diagnostic> reportDiagnostic)
+    {
+        foreach (var attribute in type.GetAttributes())
+        {
+            if (!IsEntityTypeConfigurationAttribute(attribute))
+            {
+                yield return attribute;
+            }
+            else if (attribute.ConstructorArguments.FirstOrDefault().Value is not ITypeSymbol configuration || !TryGetReadonlyName(configuration, out _))
+            {
+                var configurationName = attribute.ConstructorArguments.FirstOrDefault().Value is ITypeSymbol named ? named.ToDisplayString() : "?";
+                reportDiagnostic(Diagnostic.Create(DiagnosticDescriptors.ExternalEntityTypeConfiguration, Location.None,
+                    type.ToDisplayString(), configurationName, readonlyName));
+            }
+        }
+    }
+
+    private string EntityTypeConfigurationAttribute(INamedTypeSymbol type)
+    {
+        var attribute = type.GetAttributes().FirstOrDefault(IsEntityTypeConfigurationAttribute);
+        return attribute?.ConstructorArguments.FirstOrDefault().Value is ITypeSymbol configuration && TryGetReadonlyName(configuration, out _)
+            ? $"    [global::Microsoft.EntityFrameworkCore.EntityTypeConfigurationAttribute(typeof({Render(configuration)}))]" + Environment.NewLine
+            : "";
+    }
 
     /// <summary>EF Core and data-annotation attributes ([Key], [MaxLength], [Owned], ...), written fully qualified.</summary>
     private static string Attributes(IEnumerable<AttributeData> attributes, string indent)
