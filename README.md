@@ -86,7 +86,7 @@ EF Core derives some store names from type names: the table of an entity without
 
 Names EF Core builds from navigation names (column prefixes of owned types, foreign keys named after a navigation) are left as they are, because navigations keep their names, even when a navigation is named like a readonly type (`ReadOnlyAddress`). Foreign key names are rebuilt the way EF Core builds them, from the original type name and the principal key's name (`Customer` with key `CustomerId` gives `CustomerId`). Column names configured for one table (`ToTable("Orders", t => t.Property(...).HasColumnName(...))`) are explicit and kept. An owned type on its owner's table follows the owner, and a shared-type entity keeps the name it was given (`SharedTypeEntity<Dictionary<string, object>>("...")`), unless it is an implicit join entity named after its two types.
 
-The convention is registered in `ConfigureConventions`: the generated context overrides it, or, when your context overrides it, the copied override registers the convention at the end. It needs EF Core 7 or later; with older versions warning `RDCTX005` asks you to configure these names explicitly. Without a relational provider only discriminator values are restored.
+The convention is registered in `ConfigureConventions`: the generated context overrides it, or, when your context overrides it, the copied override registers the convention as its first statement. It needs EF Core 7 or later; with older versions warning `RDCTX005` asks you to configure these names explicitly. Without a relational provider only discriminator values are restored.
 
 ## Entities in another project
 

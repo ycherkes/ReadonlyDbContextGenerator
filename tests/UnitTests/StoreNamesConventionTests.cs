@@ -247,6 +247,41 @@ namespace UnitTests
         }
 
         [Fact]
+        public void ConventionIsRegisteredBeforeAnEarlyReturnOfTheCopiedOverride()
+        {
+            var source = """
+                using Microsoft.EntityFrameworkCore;
+
+                namespace App
+                {
+                    public class Item { public int Id { get; set; } public decimal Price { get; set; } }
+
+                    public class AppContext : DbContext
+                    {
+                        public static bool Precise;
+                        public DbSet<Item> Items { get; set; } = null!;
+
+                        protected override void ConfigureConventions(ModelConfigurationBuilder builder)
+                        {
+                            if (!Precise)
+                            {
+                                return;
+                            }
+
+                            builder.Properties<decimal>().HavePrecision(18, 2);
+                        }
+                    }
+                }
+                """;
+
+            var result = GeneratorHarness.RunAndAssertCompiles(source);
+
+            var context = result.GeneratedSource("ReadOnlyAppContext.g.cs");
+            var registration = context.IndexOf("builder.Conventions.Add(_ => new ReadOnlyStoreNamesConvention());", StringComparison.Ordinal);
+            Assert.True(registration >= 0 && registration < context.IndexOf("if (!Precise)", StringComparison.Ordinal), context);
+        }
+
+        [Fact]
         public void EntityTypesNamedOnlyByTypeOfInFluentApiCallsAreGenerated()
         {
             var source = """

@@ -65,7 +65,7 @@ internal sealed class StoreNamesConventionEmitter
     public static bool DeclaresConfigureConventions(INamedTypeSymbol contextType) =>
         contextType.GetMembers("ConfigureConventions").OfType<IMethodSymbol>().Any(method => method.IsOverride && method.Parameters.Length == 1);
 
-    /// <summary>Adds the registration of the convention to a copied <c>ConfigureConventions</c> override.</summary>
+    /// <summary>Adds the registration of the convention at the start of a copied <c>ConfigureConventions</c> override.</summary>
     public static MemberDeclarationSyntax WithRegistration(MemberDeclarationSyntax member)
     {
         if (member is not MethodDeclarationSyntax { Identifier.ValueText: "ConfigureConventions", ParameterList.Parameters.Count: 1 } method
@@ -77,14 +77,15 @@ internal sealed class StoreNamesConventionEmitter
         var parameter = method.ParameterList.Parameters[0].Identifier.ValueText;
         var registration = SyntaxFactory.ParseStatement($"{EscapeIdentifier(parameter)}.Conventions.Add(_ => new {ConventionClassName}());");
 
+        // First, so an early return of the override does not skip it.
         if (method.Body != null)
         {
-            return method.WithBody(method.Body.AddStatements(registration));
+            return method.WithBody(method.Body.WithStatements(method.Body.Statements.Insert(0, registration)));
         }
 
         if (method.ExpressionBody != null)
         {
-            var body = SyntaxFactory.Block(SyntaxFactory.ExpressionStatement(method.ExpressionBody.Expression), registration);
+            var body = SyntaxFactory.Block(registration, SyntaxFactory.ExpressionStatement(method.ExpressionBody.Expression));
             return method.WithExpressionBody(null).WithSemicolonToken(default).WithBody(body);
         }
 
