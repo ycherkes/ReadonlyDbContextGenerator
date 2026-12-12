@@ -147,7 +147,12 @@ internal sealed class ExternalEntityEmitter
             }
 
             accessors.Append('}');
-            return $"{accessibility} {propertyType} {name} {accessors}";
+
+            // A collection navigation starts empty, as the original most likely does, unless it is declared nullable.
+            var initializer = isCollectionNavigation && !IsAnnotated(property.Type)
+                ? $" = new global::System.Collections.Generic.List<{Render(element)}>();"
+                : "";
+            return $"{accessibility} {propertyType} {name} {accessors}{initializer}";
         }
 
         // A property over the field a model manifest names, a field configured explicitly (HasField, [BackingField]),

@@ -441,6 +441,8 @@ public class ExternalEntityTests
                     public int Id { get; private set; }
                     public IReadOnlyCollection<OrderLine> Lines => _lines;
                     public IReadOnlyCollection<OrderLine>? Archived => _archived;
+                    public ICollection<OrderLine> History { get; private set; } = new List<OrderLine>();
+                    public ICollection<OrderLine>? Drafts { get; private set; }
                 }
             }
             """;
@@ -450,6 +452,8 @@ public class ExternalEntityTests
         var order = result.GeneratedSource("ReadOnlyOrder.g.cs");
         Assert.True(order.Contains("private global::System.Collections.Generic.List<ReadOnlyOrderLine> _lines = new();"), order);
         Assert.True(order.Contains("private global::System.Collections.Generic.List<ReadOnlyOrderLine>? _archived;"), order);
+        Assert.True(order.Contains("public global::System.Collections.Generic.IReadOnlyCollection<ReadOnlyOrderLine> History { get; private init; } = new global::System.Collections.Generic.List<ReadOnlyOrderLine>();"), order);
+        Assert.True(order.Contains("public global::System.Collections.Generic.IReadOnlyCollection<ReadOnlyOrderLine>? Drafts { get; private init; }" + "\n"), order);
     }
 
     [Fact]
