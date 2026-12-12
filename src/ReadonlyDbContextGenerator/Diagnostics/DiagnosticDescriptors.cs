@@ -36,6 +36,14 @@ internal static class DiagnosticDescriptors
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor ExternalEntityTypeConfiguration = new(
+        id: "RDCTX010",
+        title: "Entity type configuration of an entity from another assembly is not applied",
+        messageFormat: "'{0}' is configured with [EntityTypeConfiguration(typeof({1}))]. '{1}' configures '{0}', not '{2}', and has no readonly counterpart, so the readonly model does not apply it. Configure '{2}' in the readonly context or an IEntityTypeConfiguration<{2}> in this project.",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public static readonly DiagnosticDescriptor ExternalMemberWithoutSource = new(
         id: "RDCTX004",
         title: "Member of an entity from another assembly has no source",
