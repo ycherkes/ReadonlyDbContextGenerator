@@ -98,6 +98,14 @@ namespace UnitTests
         public int StoreVendorId { get; set; }
     }
 
+    /// <summary>A CLR property of another type takes the foreign key's name, so EF Core numbers the shadow key.</summary>
+    public sealed class StoreRefund
+    {
+        public int Id { get; set; }
+        public StoreAccount? Account { get; set; }
+        public string AccountReadOnlyStoreAccountId { get; set; } = "";
+    }
+
     public sealed class StoreInvoice
     {
         public int Id { get; set; }
@@ -123,6 +131,7 @@ namespace UnitTests
             modelBuilder.Entity<StoreAccount>().HasKey(a => a.ReadOnlyStoreAccountId);
             modelBuilder.Entity<StoreTicket>().ToTable("ReadOnlyStoreTicket").OwnsOne(t => t.Seat);
             modelBuilder.Entity<StoreArticle>().HasMany(a => a.Topics).WithMany(t => t.Articles).UsingEntity("ReadOnlyStoreArticleReadOnlyStoreTopic");
+            modelBuilder.Entity<StoreRefund>();
             modelBuilder.Entity<StoreParcel>(parcel =>
             {
                 parcel.Property(p => p.Id).HasColumnName("ReadOnlyStoreParcelId");
@@ -166,6 +175,7 @@ namespace UnitTests
             Assert.Contains("ReadOnlyStoreBook.Name", expected);
             Assert.Contains("ReadOnlyStoreArticleReadOnlyStoreTopic.ArticlesId", expected);
             Assert.Contains("StoreInvoice.AccountReadOnlyStoreAccountId", expected);
+            Assert.Contains("StoreRefund.AccountReadOnlyStoreAccountId1", expected);
             Assert.Contains("StoreInvoice.StoreVendorId", expected);
             Assert.Equal(expected, Describe(readOnly.Model));
         }
