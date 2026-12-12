@@ -350,6 +350,76 @@ public class ExternalEntityTests
     }
 
     [Fact]
+    public void VirtualPropertiesStayVirtualAndOverridesOverride()
+    {
+        var domain = """
+            using System.Collections.Generic;
+
+            namespace Shop.Domain
+            {
+                public class OrderLine
+                {
+                    protected OrderLine() { }
+                    public int Id { get; private set; }
+                    public virtual Order Order { get; private set; } = null!;
+                }
+
+                public class Order
+                {
+                    private readonly List<OrderLine> _lines = new();
+                    protected Order() { }
+                    public int Id { get; private set; }
+                    public virtual string Number { get; protected set; } = "";
+                    public virtual IReadOnlyCollection<OrderLine> Lines => _lines;
+                }
+
+                public class RushOrder : Order
+                {
+                    protected RushOrder() { }
+                    public override string Number { get; protected set; } = "";
+                }
+            }
+            """;
+
+        var infrastructure = Context().Replace("public DbSet<Order> Orders { get; set; } = null!;",
+            "public DbSet<Order> Orders { get; set; } = null!; public DbSet<RushOrder> RushOrders { get; set; } = null!;");
+        var (result, _) = Generate(infrastructure, domainSource: domain);
+
+        var order = result.GeneratedSource("ReadOnlyOrder.g.cs");
+        Assert.True(order.Contains("public virtual string Number { get; protected init; }"), order);
+        Assert.True(order.Contains("public virtual global::System.Collections.Generic.IReadOnlyCollection<ReadOnlyOrderLine> Lines => _lines;"), order);
+        Assert.Contains("public virtual ReadOnlyOrder Order { get; private init; }", result.GeneratedSource("ReadOnlyOrderLine.g.cs"));
+        var rush = result.GeneratedSource("ReadOnlyRushOrder.g.cs");
+        Assert.True(rush.Contains("public override string Number { get; protected init; }"), rush);
+    }
+
+    [Fact]
+    public void NullableAnnotationsOfUnconstrainedTypeParametersAreKept()
+    {
+        var domain = """
+            namespace Shop.Domain
+            {
+                public abstract class Document<T>
+                {
+                    public int Id { get; private set; }
+                    public T? Note { get; private set; }
+                }
+
+                public class Order : Document<string>
+                {
+                    private Order() { }
+                }
+            }
+            """;
+
+        var (result, output) = Generate(Context(), domainSource: domain);
+
+        Assert.Contains("public T? Note { get; private init; }", result.GeneratedSource("ReadOnlyDocument.g.cs"));
+        var note = output.GetTypeByMetadataName("Shop.Generated.ReadOnlyOrder")!.BaseType!.GetMembers("Note").OfType<IPropertySymbol>().Single();
+        Assert.Equal(NullableAnnotation.Annotated, note.NullableAnnotation);
+    }
+
+    [Fact]
     public void MembersTheUserDeclaresInAPartialReadonlyTypeAreNotGenerated()
     {
         var userPart = """

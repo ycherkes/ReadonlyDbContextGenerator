@@ -124,7 +124,7 @@ internal sealed class ExternalEntityEmitter
     private string EmitProperty(INamedTypeSymbol type, IPropertySymbol property, IReadOnlyList<IFieldSymbol> fields, string readonlyName,
         Action<Diagnostic> reportDiagnostic)
     {
-        var accessibility = Accessibility(property.DeclaredAccessibility);
+        var accessibility = Accessibility(property.DeclaredAccessibility) + VirtualModifiers(property);
         var isCollectionNavigation = TryGetCollectionNavigationElement(property.Type, out var element);
         var propertyType = isCollectionNavigation
             ? $"global::System.Collections.Generic.IReadOnlyCollection<{Render(element)}>{(IsAnnotated(property.Type) ? "?" : "")}"
@@ -246,7 +246,8 @@ internal sealed class ExternalEntityEmitter
         switch (type)
         {
             case ITypeParameterSymbol parameter:
-                return parameter.Name + (IsAnnotated(type) && type.IsReferenceType ? "?" : "");
+                // T? of an unconstrained T is valid and keeps the optional mapping of Document<string>.Note.
+                return parameter.Name + (IsAnnotated(type) && !type.IsValueType ? "?" : "");
             case IArrayTypeSymbol array:
                 return Render(array.ElementType) + "[" + new string(',', array.Rank - 1) + "]" + (IsAnnotated(type) ? "?" : "");
             case INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable:
@@ -294,6 +295,22 @@ internal sealed class ExternalEntityEmitter
         type is INamedTypeSymbol { TypeKind: TypeKind.Class, IsAbstract: false, IsGenericType: true } named
         && SymbolHelper.IsCollection(named.OriginalDefinition)
         && named.InstanceConstructors.Any(c => c.Parameters.Length == 0 && c.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Public);
+
+    /// <summary>
+    /// <c>virtual</c> (lazy-loading and change-tracking proxies need it), or <c>override</c> of a property of a generated base
+    /// type; an override of another base type's property is declared as a new property.
+    /// </summary>
+    private string VirtualModifiers(IPropertySymbol property)
+    {
+        if (property.IsOverride)
+        {
+            return property.OverriddenProperty is { } overridden && TryGetReadonlyName(overridden.ContainingType, out _)
+                ? (property.IsSealed ? " sealed override" : " override")
+                : "";
+        }
+
+        return property.IsVirtual && !property.ContainingType.IsSealed ? " virtual" : "";
+    }
 
     private static bool IsAnnotated(ITypeSymbol type) => type.NullableAnnotation == NullableAnnotation.Annotated;
 
