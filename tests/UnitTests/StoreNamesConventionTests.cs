@@ -126,6 +126,22 @@ namespace UnitTests
         public List<StoreLetter> Received { get; set; } = new();
     }
 
+    /// <summary>A TPH hierarchy without a DbSet whose siblings have incompatible columns of one name.</summary>
+    public abstract class StoreDocument
+    {
+        public int Id { get; set; }
+    }
+
+    public sealed class StoreMemo : StoreDocument
+    {
+        public int Code { get; set; }
+    }
+
+    public sealed class StoreReceipt : StoreDocument
+    {
+        public string Code { get; set; } = "";
+    }
+
     public sealed class StoreInvoice
     {
         public int Id { get; set; }
@@ -152,6 +168,9 @@ namespace UnitTests
             modelBuilder.Entity<StoreTicket>().ToTable("ReadOnlyStoreTicket").OwnsOne(t => t.Seat);
             modelBuilder.Entity<StoreArticle>().HasMany(a => a.Topics).WithMany(t => t.Articles).UsingEntity("ReadOnlyStoreArticleReadOnlyStoreTopic");
             modelBuilder.Entity<StoreRefund>();
+            modelBuilder.Entity<StoreDocument>();
+            modelBuilder.Entity<StoreMemo>();
+            modelBuilder.Entity<StoreReceipt>();
             modelBuilder.Entity<StoreAuthor>(author =>
             {
                 author.HasMany(a => a.Sent).WithOne();
@@ -205,6 +224,7 @@ namespace UnitTests
             Assert.Contains("StoreInvoice.AccountReadOnlyStoreAccountId", expected);
             Assert.Contains("StoreRefund.AccountReadOnlyStoreAccountId1", expected);
             Assert.Contains("StoreGift.StoreBookId1", expected);
+            Assert.Equal(2, expected.Count(column => column.StartsWith("StoreDocument.", StringComparison.Ordinal) && column.EndsWith("Code", StringComparison.Ordinal)));
             Assert.Equal(3, expected.Count(column => column.StartsWith("StoreLetter.", StringComparison.Ordinal)));
             foreach (var navigation in new[] { "Sent", "Received" })
             {

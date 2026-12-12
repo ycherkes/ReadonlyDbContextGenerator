@@ -182,10 +182,38 @@ internal sealed class StoreNamesConventionEmitter
         if (_isRelational)
         {
             builder.AppendLine();
+            builder.AppendLine("                // Column names EF Core chose for a table (a clash between TPH siblings) are kept for its old name: they move");
+            builder.AppendLine("                // to the restored table.");
+            builder.AppendLine("                var moved = new global::System.Collections.Generic.List<(global::Microsoft.EntityFrameworkCore.Metadata.IConventionEntityType EntityType, global::Microsoft.EntityFrameworkCore.Metadata.IConventionProperty Property, string Column)>();");
+            builder.AppendLine("                foreach (var (entityType, _) in tables)");
+            builder.AppendLine("                {");
+            builder.AppendLine("                    if (global::Microsoft.EntityFrameworkCore.Metadata.StoreObjectIdentifier.Create(entityType, global::Microsoft.EntityFrameworkCore.Metadata.StoreObjectType.Table) is not { } oldStore) continue;");
+            builder.AppendLine("                    foreach (var type in entityType.GetDerivedTypesInclusive())");
+            builder.AppendLine("                    {");
+            builder.AppendLine("                        foreach (var property in type.GetDeclaredProperties())");
+            builder.AppendLine("                        {");
+            builder.AppendLine("                            if (property.FindOverrides(oldStore) is { IsColumnNameOverridden: true, ColumnName: { } column } overrides");
+            builder.AppendLine("                                && IsByConvention(overrides.GetColumnNameConfigurationSource()))");
+            builder.AppendLine("                            {");
+            builder.AppendLine("                                moved.Add((entityType, property, column));");
+            builder.AppendLine("                                property.RemoveOverrides(oldStore);");
+            builder.AppendLine("                            }");
+            builder.AppendLine("                        }");
+            builder.AppendLine("                    }");
+            builder.AppendLine("                }");
+            builder.AppendLine();
             builder.AppendLine("                // Applied after all decisions: the table of a derived type is compared with the original name of its base.");
             builder.AppendLine("                foreach (var (entityType, table) in tables)");
             builder.AppendLine("                {");
             builder.AppendLine("                    entityType.SetTableName(table);");
+            builder.AppendLine("                }");
+            builder.AppendLine();
+            builder.AppendLine("                foreach (var (entityType, property, column) in moved)");
+            builder.AppendLine("                {");
+            builder.AppendLine("                    if (global::Microsoft.EntityFrameworkCore.Metadata.StoreObjectIdentifier.Create(entityType, global::Microsoft.EntityFrameworkCore.Metadata.StoreObjectType.Table) is { } newStore)");
+            builder.AppendLine("                    {");
+            builder.AppendLine("                        property.SetColumnName(column, newStore);");
+            builder.AppendLine("                    }");
             builder.AppendLine("                }");
             builder.AppendLine();
             builder.AppendLine("                // Columns after tables: a column name EF Core chose for one table is an override for that table's final name.");
