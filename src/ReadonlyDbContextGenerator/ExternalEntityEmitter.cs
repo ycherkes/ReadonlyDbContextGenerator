@@ -162,6 +162,13 @@ internal sealed class ExternalEntityEmitter
             // The field converts to the property type (List<IDomainEvent> to IReadOnlyCollection<IDomainEvent>).
             if (_allMembersCompilation.Value.HasImplicitConversion(backingField.Type, property.Type))
             {
+                // EF Core maps a scalar property by convention only when it has a setter: keep it, as init.
+                if (property.SetMethod != null && _allMembersCompilation.Value.HasImplicitConversion(property.Type, backingField.Type))
+                {
+                    var field = Escape(backingField.Name);
+                    return $"{accessibility} {propertyType} {name} {{ {AccessorAccessibility(property, property.GetMethod)}get => {field}; {AccessorAccessibility(property, property.SetMethod)}init => {field} = value; }}";
+                }
+
                 return $"{accessibility} {propertyType} {name} => {Escape(backingField.Name)};";
             }
         }
