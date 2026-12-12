@@ -61,36 +61,25 @@ public static class ReadonlyModelManifest
             writer.WriteNumber("formatVersion", FormatVersion);
             writer.WriteString("context", TypeName(contextType));
             writer.WriteStartArray("entityTypes");
-            foreach (var entityType in model.GetEntityTypes()
-                         .Where(entityType => !entityType.HasSharedClrType)
-                         .OrderBy(entityType => entityType.Name, StringComparer.Ordinal))
+            // Property bags (join entities) have no CLR members. An owned type used by several ownerships is an entity type
+            // per ownership with a shared CLR type: its members are merged, and different mappings of one member are
+            // all written, so the generator reports them.
+            foreach (var group in model.GetEntityTypes()
+                         .Where(entityType => !entityType.HasSharedClrType || entityType.FindOwnership() != null)
+                         .GroupBy(entityType => entityType.ClrType)
+                         .OrderBy(group => TypeName(group.Key), StringComparer.Ordinal))
             {
                 writer.WriteStartObject();
-                writer.WriteString("clrType", TypeName(entityType.ClrType));
-                if (entityType.IsOwned())
+                writer.WriteString("clrType", TypeName(group.Key));
+                if (group.Any(entityType => entityType.IsOwned()))
                 {
                     writer.WriteBoolean("owned", true);
                 }
 
                 writer.WriteStartArray("members");
-                foreach (var property in entityType.GetDeclaredProperties().Where(property => !property.IsShadowProperty()))
+                foreach (var member in group.SelectMany(Members).Distinct())
                 {
-                    WriteMember(writer, "property", property, property.ClrType, IsConverted(property));
-                }
-
-                foreach (var complexProperty in entityType.GetDeclaredComplexProperties())
-                {
-                    WriteMember(writer, "complex", complexProperty, complexProperty.ClrType, converted: false);
-                }
-
-                foreach (var navigation in entityType.GetDeclaredNavigations().Where(navigation => !navigation.IsShadowProperty()))
-                {
-                    WriteMember(writer, "navigation", navigation, navigation.ClrType, converted: false, navigation.TargetEntityType, navigation.IsCollection);
-                }
-
-                foreach (var navigation in entityType.GetDeclaredSkipNavigations().Where(navigation => !navigation.IsShadowProperty()))
-                {
-                    WriteMember(writer, "skipNavigation", navigation, navigation.ClrType, converted: false, navigation.TargetEntityType, navigation.IsCollection);
+                    Write(writer, member);
                 }
 
                 writer.WriteEndArray();
@@ -104,42 +93,81 @@ public static class ReadonlyModelManifest
         return Encoding.UTF8.GetString(stream.ToArray()).ReplaceLineEndings("\n") + "\n";
     }
 
-    private static void WriteMember(Utf8JsonWriter writer, string kind, IReadOnlyPropertyBase member, Type clrType, bool converted,
+    private sealed record Member(string Name, string Kind, string? DeclaringType, bool FieldOnly, string? Field, string ClrType, bool Converted,
+        string? Target, bool Collection);
+
+    private static IEnumerable<Member> Members(IEntityType entityType)
+    {
+        foreach (var property in entityType.GetDeclaredProperties().Where(property => !property.IsShadowProperty()))
+        {
+            yield return Describe("property", property, property.ClrType, IsConverted(property));
+        }
+
+        foreach (var complexProperty in entityType.GetDeclaredComplexProperties())
+        {
+            yield return Describe("complex", complexProperty, complexProperty.ClrType, converted: false);
+        }
+
+        foreach (var navigation in entityType.GetDeclaredNavigations().Where(navigation => !navigation.IsShadowProperty()))
+        {
+            yield return Describe("navigation", navigation, navigation.ClrType, converted: false, navigation.TargetEntityType, navigation.IsCollection);
+        }
+
+        foreach (var navigation in entityType.GetDeclaredSkipNavigations().Where(navigation => !navigation.IsShadowProperty()))
+        {
+            yield return Describe("skipNavigation", navigation, navigation.ClrType, converted: false, navigation.TargetEntityType, navigation.IsCollection);
+        }
+    }
+
+    private static Member Describe(string kind, IReadOnlyPropertyBase member, Type clrType, bool converted,
         IReadOnlyEntityType? target = null, bool collection = false)
+    {
+        // Inherited members are declared on a base class that may not be an entity type (Entity<TId>.Id).
+        var declaringType = member.PropertyInfo?.DeclaringType ?? member.FieldInfo?.DeclaringType;
+        return new Member(
+            member.Name,
+            kind,
+            declaringType != null && declaringType != member.DeclaringType.ClrType ? TypeName(declaringType) : null,
+            member.PropertyInfo == null,
+            member.FieldInfo?.Name,
+            TypeName(clrType),
+            converted,
+            target != null && (!target.HasSharedClrType || target.FindOwnership() != null) ? TypeName(target.ClrType) : null,
+            collection);
+    }
+
+    private static void Write(Utf8JsonWriter writer, Member member)
     {
         writer.WriteStartObject();
         writer.WriteString("name", member.Name);
-        writer.WriteString("kind", kind);
-
-        // Inherited members are declared on a base class that may not be an entity type (Entity<TId>.Id).
-        var declaringType = member.PropertyInfo?.DeclaringType ?? member.FieldInfo?.DeclaringType;
-        if (declaringType != null && declaringType != member.DeclaringType.ClrType)
+        writer.WriteString("kind", member.Kind);
+        if (member.DeclaringType != null)
         {
-            writer.WriteString("declaringType", TypeName(declaringType));
+            writer.WriteString("declaringType", member.DeclaringType);
         }
 
-        if (member.PropertyInfo == null)
+        if (member.FieldOnly)
         {
             writer.WriteBoolean("fieldOnly", true);
         }
 
-        if (member.FieldInfo != null)
+        if (member.Field != null)
         {
-            writer.WriteString("field", member.FieldInfo.Name);
+            writer.WriteString("field", member.Field);
         }
 
-        writer.WriteString("clrType", TypeName(clrType));
-        if (converted)
+        writer.WriteString("clrType", member.ClrType);
+        if (member.Converted)
         {
             writer.WriteBoolean("converted", true);
         }
 
-        if (target != null && !target.HasSharedClrType)
+        if (member.Target != null)
         {
-            writer.WriteString("target", TypeName(target.ClrType));
+            writer.WriteString("target", member.Target);
         }
 
-        if (collection)
+        if (member.Collection)
         {
             writer.WriteBoolean("collection", true);
         }

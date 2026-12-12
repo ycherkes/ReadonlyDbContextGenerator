@@ -65,6 +65,22 @@ public class ModelManifestTests
                 public IReadOnlyCollection<OrderLine> Lines => lineItems;
             }
 
+            public class Address
+            {
+                private string streetValue = "";
+                private Address() { }
+                public Address(string street) { streetValue = street; }
+                public string Street => streetValue;
+            }
+
+            public class Profile : Entity
+            {
+                private Profile() { }
+                public Profile(string billing, string shipping) { Billing = new Address(billing); Shipping = new Address(shipping); }
+                public Address Billing { get; private set; } = null!;
+                public Address Shipping { get; private set; } = null!;
+            }
+
             public class Customer
             {
                 private Customer() { }
@@ -90,8 +106,11 @@ public class ModelManifestTests
                 protected override void OnConfiguring(DbContextOptionsBuilder ob) => ob.UseSqlite(Connection);
                 public DbSet<Order> Orders { get; set; } = null!;
                 public DbSet<Basket> Baskets { get; set; } = null!;
+                public DbSet<Profile> Profiles { get; set; } = null!;
                 protected override void OnModelCreating(ModelBuilder b)
                 {
+                    b.Entity<Profile>().OwnsOne(p => p.Billing, a => a.Property(x => x.Street).HasField(Fields.Street));
+                    b.Entity<Profile>().OwnsOne(p => p.Shipping, a => a.Property(x => x.Street).HasField(Fields.Street));
                     b.Entity<Order>().HasMany(o => o.Lines).WithOne().HasForeignKey("OrderId");
                     b.Entity<Order>().Navigation(o => o.Lines).HasField(Fields.Items);
                     b.Entity<Basket>().HasMany(o => o.Lines).WithOne().HasForeignKey("BasketId");
@@ -103,6 +122,7 @@ public class ModelManifestTests
             {
                 public static readonly string Items = "items";
                 public static readonly string LineItems = "lineItems";
+                public static readonly string Street = "streetValue";
             }
 
             public static class Seed
@@ -117,6 +137,7 @@ public class ModelManifestTests
                     var basket = new Basket("ann");
                     basket.Add("Z");
                     context.Add(basket);
+                    context.Add(new Profile("Bill St", "Ship St"));
                     context.SaveChanges();
                 }
             }
@@ -153,6 +174,7 @@ public class ModelManifestTests
         Assert.DoesNotContain(result.Diagnostics, d => d.Id is "RDCTX006" or "RDCTX007");
         Assert.Contains("Lines => items;", result.GeneratedSource("ReadOnlyOrder.g.cs"));
         Assert.Contains("Lines => lineItems;", result.GeneratedSource("ReadOnlyBasket.g.cs"));
+        Assert.Contains("Street => streetValue;", result.GeneratedSource("ReadOnlyAddress.g.cs"));
         Assert.DoesNotContain(result.Diagnostics, d => d.Id == "RDCTX004");
 
         var probe = GeneratorHarness.Parse("""
@@ -168,21 +190,23 @@ public class ModelManifestTests
                     ReadOnlyShopContext.Connection = connection;
                     using var context = new ReadOnlyShopContext();
                     return string.Join(",", context.Orders.Include(o => o.Lines).AsEnumerable().SelectMany(o => o.Lines.Select(l => o.Number + ":" + l.Sku))
-                        .Concat(context.Baskets.Include(b => b.Lines).AsEnumerable().SelectMany(b => b.Lines.Select(l => b.Owner + ":" + l.Sku))).OrderBy(x => x));
+                        .Concat(context.Baskets.Include(b => b.Lines).AsEnumerable().SelectMany(b => b.Lines.Select(l => b.Owner + ":" + l.Sku)))
+                        .Concat(context.Profiles.AsEnumerable().Select(p => p.Billing.Street + "/" + p.Shipping.Street)).OrderBy(x => x));
                 }
             }
             """);
         var readSide = Assembly.Load(Emit(output.AddSyntaxTrees(probe)));
         var read = readSide.GetType("Probe", throwOnError: true)!.GetMethod("Read")!.Invoke(null, [connection]);
 
-        Assert.Equal("A-1:X,A-1:Y,ann:Z", read);
+        Assert.Equal("A-1:X,A-1:Y,ann:Z,Bill St/Ship St", read);
         GC.KeepAlive(domain);
     }
 
     [Fact]
     public void HasFieldWithAConstantNameIsUsedWithoutAManifest()
     {
-        var infrastructure = Infrastructure.Replace("HasField(Fields.Items)", "HasField(\"items\")").Replace("HasField(Fields.LineItems)", "HasField(\"lineItems\")");
+        var infrastructure = Infrastructure.Replace("HasField(Fields.Items)", "HasField(\"items\")").Replace("HasField(Fields.LineItems)", "HasField(\"lineItems\")")
+            .Replace("HasField(Fields.Street)", "HasField(\"streetValue\")");
 
         var (result, _) = Generate(infrastructure, "ConstantHasField");
 
@@ -238,6 +262,28 @@ public class ModelManifestTests
         Assert.Contains("'Shop.Domain.Order.Lines' to different fields", warning.GetMessage());
         Assert.DoesNotContain(result.Diagnostics, d => d.Id is "RDCTX006" or "RDCTX007");
         Assert.DoesNotContain("Lines => items", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+    }
+
+    [Fact]
+    public void OwnershipsThatMapAMemberToDifferentFieldsAreReported()
+    {
+        // One owned CLR type, two ownerships (Billing, Shipping) with different fields for Street.
+        var manifest = """
+            {
+              "formatVersion": 1,
+              "context": "Shop.Infrastructure.ShopContext",
+              "entityTypes": [
+                { "clrType": "Shop.Domain.Address", "owned": true, "members": [
+                  { "name": "Street", "kind": "property", "field": "streetValue", "clrType": "System.String" },
+                  { "name": "Street", "kind": "property", "clrType": "System.String" } ] }
+              ]
+            }
+            """;
+
+        var (result, _) = Generate(Infrastructure, "ConflictingOwnerships", ("Shop.Infrastructure.ShopContext.readonlymodel.json", manifest));
+
+        Assert.Contains("'Shop.Domain.Address.Street' to different fields", Assert.Single(result.Diagnostics, d => d.Id == "RDCTX009").GetMessage());
+        Assert.DoesNotContain("Street => streetValue;", result.GeneratedSource("ReadOnlyAddress.g.cs"));
     }
 
     [Fact]

@@ -130,7 +130,7 @@ Every `dotnet ef migrations add` and `remove` then also writes `{Namespace}.{Con
 
 The package registers its design-time services through `[assembly: DesignTimeServicesReference]`, which the generator adds to the project that references it. To write a manifest yourself, for example in a test, call `ReadonlyModelManifest.Write(context, projectDirectory)`; without the package, add the file with `<AdditionalFiles Include="Shop.Infrastructure.ShopContext.readonlymodel.json" />`.
 
-A manifest that names types, members or fields that no longer exist is not used and reported with warning `RDCTX006`; one that cannot be read, with `RDCTX007`. Readonly entities are shared by all contexts of a project, so when manifests of two contexts map a member to different fields, warning `RDCTX009` reports it and the field is inferred from naming conventions. Regenerate it, or delete it. Without a manifest the generator works as before.
+A manifest that names types, members or fields that no longer exist is not used and reported with warning `RDCTX006`; one that cannot be read, with `RDCTX007`. Readonly entities are shared by all contexts of a project, so when manifests of two contexts, or two ownerships of one owned type, map a member to different fields, warning `RDCTX009` reports it and the field is inferred from naming conventions. Regenerate it, or delete it. Without a manifest the generator works as before.
 
 ## Example
 
