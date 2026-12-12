@@ -424,8 +424,12 @@ internal sealed class ModelManifestSet
     public IEnumerable<string> EntityTypeNames => Manifests.SelectMany(manifest => manifest.EntityTypes)
         .Where(entityType => !entityType.IsComplex).Select(entityType => entityType.ClrType).Distinct();
 
-    /// <summary>Metadata names of the CLR types of properties stored through a value conversion.</summary>
-    public IEnumerable<string> ConvertedTypeNames => _members.Values.Where(member => member.Converted && member.ClrType != null).Select(member => member.ClrType).Distinct();
+    /// <summary>
+    /// Metadata names of the CLR types of properties stored through a value conversion, from every valid manifest: a
+    /// conflict between fields (RDCTX009) concerns only the field, not whether the type is stored as a scalar.
+    /// </summary>
+    public IEnumerable<string> ConvertedTypeNames => Manifests.SelectMany(manifest => manifest.EntityTypes).SelectMany(entityType => entityType.Members)
+        .Where(member => member.Converted && member.ClrType != null).Select(member => member.ClrType).Distinct();
 
     /// <summary>The field EF Core uses for a member of a type, or null when the manifest does not name one.</summary>
     public string FieldOf(ITypeSymbol declaringType, string memberName) =>

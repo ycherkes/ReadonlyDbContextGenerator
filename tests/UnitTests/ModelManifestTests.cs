@@ -378,6 +378,38 @@ public class ModelManifestTests
     }
 
     [Fact]
+    public void ConflictingFieldsDoNotDropTheConversionOfAMember()
+    {
+        var infrastructure = """
+            using Microsoft.EntityFrameworkCore;
+            using Shop.Domain;
+
+            namespace Shop.Infrastructure
+            {
+                public class ShopContext : DbContext { public DbSet<Customer> Customers { get; set; } = null!; }
+                public class AuditContext : DbContext { public DbSet<Customer> Customers { get; set; } = null!; }
+            }
+            """;
+        string Converted(string context, string field) => $$"""
+            {
+              "formatVersion": 1,
+              "context": "Shop.Infrastructure.{{context}}",
+              "entityTypes": [
+                { "clrType": "Shop.Domain.Customer", "members": [ { "name": "Id", "kind": "property"{{field}}, "clrType": "Shop.Domain.CustomerId", "converted": true } ] }
+              ]
+            }
+            """;
+
+        var (result, _) = Generate(infrastructure, "ConflictingConvertedMember",
+            ("Shop.Infrastructure.ShopContext.readonlymodel.json", Converted("ShopContext", ", \"field\": \"<Id>k__BackingField\"")),
+            ("Shop.Infrastructure.AuditContext.readonlymodel.json", Converted("AuditContext", "")));
+
+        Assert.Single(result.Diagnostics, d => d.Id == "RDCTX009");
+        Assert.DoesNotContain(result.GeneratedSources, s => s.HintName == "ReadOnlyCustomerId.g.cs");
+        Assert.Contains("public global::Shop.Domain.CustomerId Id { get; private init; }", result.GeneratedSource("ReadOnlyCustomer.g.cs"));
+    }
+
+    [Fact]
     public void DesignTimeServicesAreRegisteredWhenTheDesignPackageIsReferenced()
     {
         var source = "namespace App { public class AppContext : Microsoft.EntityFrameworkCore.DbContext { } }";
