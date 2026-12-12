@@ -88,12 +88,9 @@ public class DddScenarioTests(ITestOutputHelper output)
     private static readonly Dictionary<string, KnownIssue> KnownIssues = new()
     {
         ["05_EncapsulatedCollection_BackingField_NoDbSetForChild"] = new("3.3: convention table name of a child entity without DbSet", "read side query", "no such table: ReadOnlyOrderLine"),
-        ["08_StronglyTypedId_RecordClass_ValueConverterClass"] = new("3.1: converted id treated as entity", "readonly EF model build", "Converter for model type 'CustomerId' cannot be used"),
         ["14_TphInheritance_DerivedTypesWithoutDbSet"] = new("3.2, 3.3: derived types are not discovered; discriminator values", "readonly EF model build", "doesn't derive from 'ReadOnlyPayment'"),
         ["16_ApplyConfigurationsFromAssembly"] = new("won't fix: documented limitation (README)", "write side (original context) setup", "Cannot use table 'orders' for entity type 'ReadOnlyOrder'"),
-        ["17_DomainInSeparateAssembly_CleanArchitecture"] = new("won't fix: documented limitation (README)", "read-side usage does not compile", "RDCTX001"),
         ["22_EncapsulatedCollection_IReadOnlyList_ConventionTableName"] = new("3.3: convention table name of a child entity without DbSet", "read side query", "no such table: ReadOnlyOrderLine"),
-        ["26_StronglyTypedId_RecordClass_NoEntityCtor_ConverterClass"] = new("3.1: converted id treated as entity", "readonly EF model build", "Converter for model type 'CustomerId' cannot be used"),
     };
 
     private sealed record Scenario(string Domain, string Probe, string? SeparateDomainAssembly = null);
@@ -1270,6 +1267,174 @@ public class DddScenarioTests(ITestOutputHelper output)
                 public static void Seed(DbContext db) { db.Add(new Order("A-1")); db.SaveChanges(); }
                 public static string Read(DbContext db) => string.Join(",", ((ReadOnlyShopContext)db).Orders.Select(o => o.Number));
                 public const string Expected = "A-1";
+            }
+            """),
+
+        ["28_ExternalDomain_AggregateWithLinesAndValueObject"] = new(
+            """
+            namespace Shop.Infrastructure
+            {
+                public class ShopContext : DbContext
+                {
+                    protected override void OnConfiguring(DbContextOptionsBuilder ob) => ob.UseSqlite(Db.Connection);
+                    public DbSet<Order> Orders { get; set; } = null!;
+                    protected override void OnModelCreating(ModelBuilder b)
+                    {
+                        b.Entity<Order>(e =>
+                        {
+                            e.OwnsOne(o => o.ShipTo);
+                            e.Ignore(o => o.Gross);
+                            e.HasMany(o => o.Lines).WithOne().HasForeignKey("OrderId");
+                            e.Navigation(o => o.Lines).UsePropertyAccessMode(PropertyAccessMode.Field);
+                        });
+                        b.Entity<OrderLine>().ToTable("OrderLines");
+                    }
+                }
+            }
+            """,
+            $$"""
+            public static class Probe
+            {
+            {{StdProbeFactories}}
+                public static void Seed(DbContext db)
+                {
+                    var o = new Order("A-1", new Address("Main 1", "Kyiv"));
+                    o.AddLine("X", 2, 10m); o.AddLine("Y", 1, 5m);
+                    db.Add(o); db.SaveChanges();
+                }
+                public static string Read(DbContext db)
+                {
+                    var o = ((ReadOnlyShopContext)db).Orders.Include(x => x.Lines).Single();
+                    return $"{o.Number}|{o.ShipTo.City}|{o.Net:0}|" + string.Join(",", o.Lines.OrderBy(l => l.Sku).Select(l => l.Sku + "x" + l.Quantity));
+                }
+                public const string Expected = "A-1|Kyiv|25|Xx2,Yx1";
+            }
+            """,
+            SeparateDomainAssembly: """
+            namespace Shop.Domain
+            {
+                public sealed class Address
+                {
+                    private Address() { }
+                    public Address(string street, string city) { Street = street; City = city; }
+                    public string Street { get; private set; } = "";
+                    public string City { get; private set; } = "";
+                }
+                public class OrderLine
+                {
+                    private OrderLine() { }
+                    internal OrderLine(string sku, int quantity, decimal price) { Sku = sku; Quantity = quantity; Price = price; }
+                    public int Id { get; private set; }
+                    public string Sku { get; private set; } = "";
+                    public int Quantity { get; private set; }
+                    public decimal Price { get; private set; }
+                }
+                public class Order
+                {
+                    private readonly List<OrderLine> _lines = new();
+                    private Order() { }
+                    public Order(string number, Address shipTo) { Number = number; ShipTo = shipTo; }
+                    public int Id { get; private set; }
+                    public string Number { get; private set; } = "";
+                    public Address ShipTo { get; private set; } = null!;
+                    public decimal Net { get; private set; }
+                    public decimal Gross => Net * 1.2m;
+                    public IReadOnlyCollection<OrderLine> Lines => _lines.AsReadOnly();
+                    public void AddLine(string sku, int quantity, decimal price) { _lines.Add(new OrderLine(sku, quantity, price)); Net += quantity * price; }
+                }
+            }
+            """),
+
+        ["29_ExternalDomain_ConvertedIdAndSmartEnum"] = new(
+            """
+            namespace Shop.Infrastructure
+            {
+                public sealed class CustomerIdConverter : ValueConverter<CustomerId, Guid> { public CustomerIdConverter() : base(id => id.Value, v => new CustomerId(v)) { } }
+                public class ShopContext : DbContext
+                {
+                    protected override void OnConfiguring(DbContextOptionsBuilder ob) => ob.UseSqlite(Db.Connection);
+                    public DbSet<Customer> Customers { get; set; } = null!;
+                    protected override void OnModelCreating(ModelBuilder b) => b.Entity<Customer>(e =>
+                    {
+                        e.HasKey(c => c.Id);
+                        e.Property(c => c.Id).HasConversion(new CustomerIdConverter());
+                        e.Property(c => c.Status).HasConversion(s => s.Value, v => CustomerStatus.FromValue(v));
+                    });
+                }
+            }
+            """,
+            $$"""
+            public static class Probe
+            {
+            {{StdProbeFactories}}
+                public static void Seed(DbContext db) { db.Add(new Customer(new CustomerId(Guid.Parse("33333333-3333-3333-3333-333333333333")), "Ann", CustomerStatus.Gold)); db.SaveChanges(); }
+                public static string Read(DbContext db) => string.Join(",", ((ReadOnlyShopContext)db).Customers.AsEnumerable().Select(c => c.Name + ":" + c.Id.Value.ToString()[..4] + ":" + c.Status.Name));
+                public const string Expected = "Ann:3333:Gold";
+            }
+            """,
+            SeparateDomainAssembly: """
+            namespace Shop.Domain
+            {
+                public sealed record CustomerId(Guid Value);
+                public sealed class CustomerStatus
+                {
+                    public static readonly CustomerStatus Regular = new(1, nameof(Regular));
+                    public static readonly CustomerStatus Gold = new(2, nameof(Gold));
+                    private CustomerStatus(int value, string name) { Value = value; Name = name; }
+                    public int Value { get; }
+                    public string Name { get; }
+                    public static CustomerStatus FromValue(int value) => new[] { Regular, Gold }.Single(s => s.Value == value);
+                }
+                public class Customer
+                {
+                    private Customer() { }
+                    public Customer(CustomerId id, string name, CustomerStatus status) { Id = id; Name = name; Status = status; }
+                    public CustomerId Id { get; private set; } = null!;
+                    public string Name { get; private set; } = "";
+                    public CustomerStatus Status { get; private set; } = null!;
+                }
+            }
+            """),
+
+        ["30_ExternalDomain_GenericEntityBase"] = new(
+            """
+            namespace Shop.Infrastructure
+            {
+                public class ShopContext : DbContext
+                {
+                    protected override void OnConfiguring(DbContextOptionsBuilder ob) => ob.UseSqlite(Db.Connection);
+                    public DbSet<Order> Orders { get; set; } = null!;
+                    protected override void OnModelCreating(ModelBuilder b) => b.Entity<Order>().Ignore(o => o.DomainEvents);
+                }
+            }
+            """,
+            $$"""
+            public static class Probe
+            {
+            {{StdProbeFactories}}
+                public static void Seed(DbContext db) { db.Add(Order.Place("A-1")); db.SaveChanges(); }
+                public static string Read(DbContext db) => string.Join(",", ((ReadOnlyShopContext)db).Orders.AsEnumerable().Select(o => o.Id + ":" + o.Number));
+                public const string Expected = "1:A-1";
+            }
+            """,
+            SeparateDomainAssembly: """
+            namespace Shop.Domain
+            {
+                public interface IDomainEvent { }
+                public abstract class Entity<TId> where TId : notnull
+                {
+                    private readonly List<IDomainEvent> _domainEvents = new();
+                    public TId Id { get; protected set; } = default!;
+                    public IReadOnlyCollection<IDomainEvent> DomainEvents => _domainEvents.AsReadOnly();
+                    protected void AddDomainEvent(IDomainEvent e) => _domainEvents.Add(e);
+                }
+                public sealed record OrderPlaced(string Number) : IDomainEvent;
+                public class Order : Entity<int>
+                {
+                    private Order() { }
+                    public string Number { get; private set; } = "";
+                    public static Order Place(string number) { var o = new Order { Number = number }; o.AddDomainEvent(new OrderPlaced(number)); return o; }
+                }
             }
             """),
 

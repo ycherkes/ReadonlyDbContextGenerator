@@ -274,9 +274,11 @@ internal sealed class MemberTransferPlan
 
         void Enqueue(IMethodSymbol method)
         {
+            // A method without source (an entity from another assembly) cannot be copied.
             var normalized = Normalize(method);
             if (IsTransferableKind(normalized)
                 && !normalized.IsImplicitlyDeclared
+                && normalized.DeclaringSyntaxReferences.Length > 0
                 && normalized.ContainingType != null
                 && types.Contains(normalized.ContainingType.OriginalDefinition)
                 && candidates.Add(normalized))

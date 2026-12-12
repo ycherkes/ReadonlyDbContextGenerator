@@ -1,0 +1,504 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Operations;
+using ReadonlyDbContextGenerator.Diagnostics;
+using ReadonlyDbContextGenerator.Helpers;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+
+namespace ReadonlyDbContextGenerator;
+
+/// <summary>
+/// Builds the readonly counterpart of an entity declared in another assembly (a domain project) from its metadata.
+/// <para>
+/// A referenced assembly has no source, so nothing is copied: the type is rebuilt from symbols of a compilation
+/// that imports private members too (<see cref="MetadataImportOptions.All"/>), which shows private setters,
+/// auto-property backing fields and private fields. Stored properties keep their accessors (setters become
+/// <c>init</c>), collection navigations become <c>IReadOnlyCollection&lt;ReadOnlyX&gt;</c> over their backing field,
+/// private fields are kept for <c>HasField</c> and <c>Property("_x")</c>, and EF Core and data-annotation attributes
+/// are copied. Behaviour cannot be: method and accessor bodies exist only as IL. A computed property that a
+/// readonly context or configuration references gets a getter that throws (RDCTX004), unless the user declares
+/// it in their own part of the <c>partial</c> readonly type.
+/// </para>
+/// </summary>
+internal sealed class ExternalEntityEmitter
+{
+    private static readonly string[] CopiedAttributeNamespaces =
+    [
+        "System.ComponentModel.DataAnnotations",
+        "System.ComponentModel.DataAnnotations.Schema",
+        "Microsoft.EntityFrameworkCore"
+    ];
+
+    private readonly Compilation _compilation;
+    private readonly Lazy<Compilation> _allMembersCompilation;
+    private readonly Dictionary<string, string> _readonlyNameByMetadataName;
+    private readonly EntityClassifier _classifier;
+    private readonly string _namespace;
+    private readonly Dictionary<string, Location> _referencedMembers;
+    private readonly Dictionary<string, string> _configuredFields = new(StringComparer.Ordinal);
+    private readonly HashSet<IAssemblySymbol> _reportedReferenceAssemblies = new(SymbolEqualityComparer.Default);
+
+    public ExternalEntityEmitter(Compilation compilation, IReadOnlyDictionary<ITypeSymbol, string> generatedTypeNames,
+        EntityClassifier classifier, string generatedNamespace, IEnumerable<SyntaxNode> contextAndConfigurationSyntax)
+    {
+        _compilation = compilation;
+        _allMembersCompilation = new Lazy<Compilation>(() =>
+            compilation.WithOptions(compilation.Options.WithMetadataImportOptions(MetadataImportOptions.All)));
+        _readonlyNameByMetadataName = generatedTypeNames.ToDictionary(pair => GetFullMetadataName(pair.Key), pair => pair.Value, StringComparer.Ordinal);
+        _classifier = classifier;
+        _namespace = generatedNamespace;
+        var syntaxNodes = contextAndConfigurationSyntax.ToList();
+        _referencedMembers = FindReferencedExternalMembers(syntaxNodes);
+        FindConfiguredFields(syntaxNodes);
+    }
+
+    public static bool IsExternal(ITypeSymbol type) => type.DeclaringSyntaxReferences.Length == 0;
+
+    /// <summary>A reference assembly (<c>[assembly: ReferenceAssembly]</c>) has no private members to read.</summary>
+    private static bool IsReferenceAssembly(IAssemblySymbol assembly) =>
+        assembly != null && assembly.GetAttributes().Any(attribute =>
+            attribute.AttributeClass is { Name: "ReferenceAssemblyAttribute" } attributeClass
+            && attributeClass.ContainingNamespace?.ToDisplayString() == "System.Runtime.CompilerServices");
+
+    public (string HintName, string Source) Emit(INamedTypeSymbol type, string readonlyName, string hintName, Action<Diagnostic> reportDiagnostic)
+    {
+        if (IsReferenceAssembly(type.ContainingAssembly) && _reportedReferenceAssemblies.Add(type.ContainingAssembly))
+        {
+            reportDiagnostic(Diagnostic.Create(DiagnosticDescriptors.ExternalEntityFromReferenceAssembly, Location.None, type.ContainingAssembly.Name));
+        }
+
+        var metadataName = GetFullMetadataName(type);
+        var view = _allMembersCompilation.Value.GetTypeByMetadataName(metadataName) ?? type;
+        var userPart = FindUserPart(readonlyName, type.Arity);
+        var userMembers = new HashSet<string>(userPart?.GetMembers().Where(m => !m.IsImplicitlyDeclared).Select(m => m.Name) ?? [], StringComparer.Ordinal);
+
+        var fields = view.GetMembers().OfType<IFieldSymbol>().Where(field => !field.IsStatic && !field.IsConst && !field.IsImplicitlyDeclared).ToList();
+        var members = new StringBuilder();
+
+        // EF Core materializes the entity through a parameterless constructor and the property accessors. Readonly
+        // counterparts of derived types call it, so it is private only in sealed types.
+        if (userPart == null || !userPart.InstanceConstructors.Any(c => c.Parameters.Length == 0 && !c.IsImplicitlyDeclared))
+        {
+            members.AppendLine($"    {(view.IsSealed ? "private" : "protected")} {readonlyName}() {{ }}");
+        }
+
+        foreach (var field in fields.Where(field => !field.Name.StartsWith("<", StringComparison.Ordinal) && !userMembers.Contains(field.Name)))
+        {
+            var initializer = field.IsReadOnly && IsConstructibleCollection(field.Type) ? " = new()" : string.Empty;
+            members.AppendLine($"    {Accessibility(field.DeclaredAccessibility)} {(field.IsReadOnly ? "readonly " : "")}{Render(field.Type)} {Escape(field.Name)}{initializer};");
+        }
+
+        foreach (var property in view.GetMembers().OfType<IPropertySymbol>()
+                     .Where(p => !p.IsStatic && !p.IsIndexer && !p.IsImplicitlyDeclared && p.ExplicitInterfaceImplementations.Length == 0)
+                     .Where(p => !userMembers.Contains(p.Name)))
+        {
+            var declaration = EmitProperty(view, property, fields, readonlyName, reportDiagnostic);
+            if (declaration != null)
+            {
+                members.Append(Attributes(property.GetAttributes(), "    "));
+                members.AppendLine(declaration);
+            }
+        }
+
+        var source = new StringBuilder();
+        source.AppendLine("#nullable enable annotations");
+        source.AppendLine("using System;");
+        source.AppendLine("using System.Collections.Generic;");
+        source.AppendLine();
+        source.AppendLine($"namespace {_namespace}");
+        source.AppendLine("{");
+        source.Append(Attributes(TypeAttributes(view, readonlyName, reportDiagnostic), "    "));
+        source.Append(EntityTypeConfigurationAttribute(view));
+        source.AppendLine($"    {Header(view, readonlyName)}");
+        source.AppendLine("    {");
+        source.Append(Indent(members.ToString()));
+        source.AppendLine("    }");
+        source.AppendLine("}");
+        return (hintName, source.ToString());
+    }
+
+    private string EmitProperty(INamedTypeSymbol type, IPropertySymbol property, IReadOnlyList<IFieldSymbol> fields, string readonlyName,
+        Action<Diagnostic> reportDiagnostic)
+    {
+        var accessibility = Accessibility(property.DeclaredAccessibility);
+        var isCollectionNavigation = TryGetCollectionNavigationElement(property.Type, out var element);
+        var propertyType = isCollectionNavigation
+            ? $"global::System.Collections.Generic.IReadOnlyCollection<{Render(element)}>{(IsAnnotated(property.Type) ? "?" : "")}"
+            : Render(property.Type);
+        var name = Escape(property.Name);
+
+        // An auto-property: a stored value with the original accessors; a setter becomes init.
+        if (fields.Any(field => field.Name == $"<{property.Name}>k__BackingField"))
+        {
+            var accessors = new StringBuilder("{ ");
+            accessors.Append(AccessorAccessibility(property, property.GetMethod)).Append("get; ");
+            if (property.SetMethod != null)
+            {
+                accessors.Append(AccessorAccessibility(property, property.SetMethod)).Append("init; ");
+            }
+
+            accessors.Append('}');
+            return $"{accessibility} {propertyType} {name} {accessors}";
+        }
+
+        // A property over a field configured explicitly (HasField, [BackingField]) or one EF Core finds by convention
+        // (_lines, _Lines, m_lines, m_Lines, lines).
+        var backingField = ConfiguredField(type, property) is { } configuredField
+            ? fields.FirstOrDefault(f => f.Name == configuredField)
+            : null;
+        backingField ??= BackingFieldCandidates(property.Name).Select(candidate => fields.FirstOrDefault(f => f.Name == candidate)).FirstOrDefault(f => f != null);
+        if (backingField != null)
+        {
+            if (isCollectionNavigation)
+            {
+                var value = IsReadOnlyCollection(backingField.Type) ? Escape(backingField.Name) : $"({propertyType}){Escape(backingField.Name)}";
+                return $"{accessibility} {propertyType} {name} => {value};";
+            }
+
+            // The field converts to the property type (List<IDomainEvent> to IReadOnlyCollection<IDomainEvent>).
+            if (_allMembersCompilation.Value.HasImplicitConversion(backingField.Type, property.Type))
+            {
+                return $"{accessibility} {propertyType} {name} => {Escape(backingField.Name)};";
+            }
+        }
+
+        // A settable property without a field of its own: keep it as stored data.
+        if (property.SetMethod != null)
+        {
+            return $"{accessibility} {propertyType} {name} {{ {AccessorAccessibility(property, property.GetMethod)}get; {AccessorAccessibility(property, property.SetMethod)}init; }}";
+        }
+
+        // A computed property: its body is IL only. Readonly code that references it gets a getter that throws.
+        if (_referencedMembers.TryGetValue($"{GetFullMetadataName(type)}.{property.Name}", out var location))
+        {
+            reportDiagnostic(Diagnostic.Create(DiagnosticDescriptors.ExternalMemberWithoutSource, location,
+                $"{type.ToDisplayString()}.{property.Name}", readonlyName,
+                $"Its getter in '{readonlyName}' throws NotSupportedException; declare the property in a partial '{readonlyName}' in this project to give it a body."));
+            return $"{accessibility} {propertyType} {name} => throw new global::System.NotSupportedException(\"'{type.Name}.{property.Name}' is computed in another assembly; declare it in a partial {readonlyName} to give it a body (see warning RDCTX004).\");";
+        }
+
+        return null;
+    }
+
+    private string Header(INamedTypeSymbol type, string readonlyName)
+    {
+        var modifiers = new List<string> { Accessibility(type.DeclaredAccessibility) };
+        if (type.IsAbstract)
+        {
+            modifiers.Add("abstract");
+        }
+        else if (type.IsSealed)
+        {
+            modifiers.Add("sealed");
+        }
+
+        modifiers.Add("partial");
+        modifiers.Add(type.IsRecord ? "record" : "class");
+
+        var typeParameters = type.TypeParameters.Length == 0 ? "" : "<" + string.Join(", ", type.TypeParameters.Select(p => p.Name)) + ">";
+        var baseList = type.BaseType != null && TryGetReadonlyName(type.BaseType, out _) ? " : " + Render(type.BaseType) : "";
+        var constraints = string.Concat(type.TypeParameters.Select(Constraint));
+        return $"{string.Join(" ", modifiers)} {readonlyName}{typeParameters}{baseList}{constraints}";
+    }
+
+    private string Constraint(ITypeParameterSymbol parameter)
+    {
+        var parts = new List<string>();
+        if (parameter.HasReferenceTypeConstraint) parts.Add("class");
+        if (parameter.HasValueTypeConstraint) parts.Add("struct");
+        if (parameter.HasUnmanagedTypeConstraint) parts.Add("unmanaged");
+        if (parameter.HasNotNullConstraint) parts.Add("notnull");
+        parts.AddRange(parameter.ConstraintTypes.Select(Render));
+        if (parameter.HasConstructorConstraint) parts.Add("new()");
+        return parts.Count == 0 ? "" : $" where {parameter.Name} : {string.Join(", ", parts)}";
+    }
+
+    /// <summary>A type in C#, with readonly counterparts for generated types and nullable annotations kept.</summary>
+    private string Render(ITypeSymbol type)
+    {
+        switch (type)
+        {
+            case ITypeParameterSymbol parameter:
+                return parameter.Name + (IsAnnotated(type) && type.IsReferenceType ? "?" : "");
+            case IArrayTypeSymbol array:
+                return Render(array.ElementType) + "[" + new string(',', array.Rank - 1) + "]" + (IsAnnotated(type) ? "?" : "");
+            case INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable:
+                return Render(nullable.TypeArguments[0]) + "?";
+            case INamedTypeSymbol named:
+                var arguments = named.TypeArguments.Length == 0 ? "" : "<" + string.Join(", ", named.TypeArguments.Select(Render)) + ">";
+                var name = TryGetReadonlyName(named, out var readonlyName)
+                    ? readonlyName
+                    : named.OriginalDefinition.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat.WithGenericsOptions(SymbolDisplayGenericsOptions.None));
+                return name + arguments + (IsAnnotated(type) && type.IsReferenceType ? "?" : "");
+            default:
+                return type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        }
+    }
+
+    private bool TryGetReadonlyName(ITypeSymbol type, out string readonlyName) =>
+        _readonlyNameByMetadataName.TryGetValue(GetFullMetadataName(type.OriginalDefinition), out readonlyName);
+
+    private bool TryGetCollectionNavigationElement(ITypeSymbol type, out ITypeSymbol element)
+    {
+        element = null;
+        if (type is INamedTypeSymbol { IsGenericType: true, TypeArguments.Length: 1 } named
+            && SymbolHelper.IsCollection(named.OriginalDefinition)
+            && TryGetReadonlyName(named.TypeArguments[0], out _))
+        {
+            element = named.TypeArguments[0];
+            return true;
+        }
+
+        return false;
+    }
+
+    private static IEnumerable<string> BackingFieldCandidates(string propertyName)
+    {
+        var camel = char.ToLowerInvariant(propertyName[0]) + propertyName.Substring(1);
+        return ["_" + camel, "_" + propertyName, "m_" + camel, "m_" + propertyName, camel];
+    }
+
+    private static bool IsReadOnlyCollection(ITypeSymbol type) =>
+        type is INamedTypeSymbol named
+        && (named.OriginalDefinition.SpecialType == SpecialType.System_Collections_Generic_IReadOnlyCollection_T
+            || named.AllInterfaces.Any(i => i.OriginalDefinition.SpecialType == SpecialType.System_Collections_Generic_IReadOnlyCollection_T));
+
+    private static bool IsConstructibleCollection(ITypeSymbol type) =>
+        type is INamedTypeSymbol { TypeKind: TypeKind.Class, IsAbstract: false, IsGenericType: true } named
+        && SymbolHelper.IsCollection(named.OriginalDefinition)
+        && named.InstanceConstructors.Any(c => c.Parameters.Length == 0 && c.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Public);
+
+    private static bool IsAnnotated(ITypeSymbol type) => type.NullableAnnotation == NullableAnnotation.Annotated;
+
+    private static string AccessorAccessibility(IPropertySymbol property, IMethodSymbol accessor) =>
+        accessor == null || accessor.DeclaredAccessibility == property.DeclaredAccessibility ? "" : Accessibility(accessor.DeclaredAccessibility) + " ";
+
+    private static string Accessibility(Accessibility accessibility) => accessibility switch
+    {
+        Microsoft.CodeAnalysis.Accessibility.Public => "public",
+        Microsoft.CodeAnalysis.Accessibility.Internal => "internal",
+        Microsoft.CodeAnalysis.Accessibility.Protected => "protected",
+        Microsoft.CodeAnalysis.Accessibility.ProtectedOrInternal => "protected internal",
+        Microsoft.CodeAnalysis.Accessibility.ProtectedAndInternal => "private protected",
+        _ => "private"
+    };
+
+    private static bool IsEntityTypeConfigurationAttribute(AttributeData attribute) =>
+        attribute.AttributeClass is { Name: "EntityTypeConfigurationAttribute" } attributeClass
+        && attributeClass.ContainingNamespace?.ToDisplayString() == "Microsoft.EntityFrameworkCore";
+
+    /// <summary>
+    /// Attributes of the type to copy. [EntityTypeConfiguration(typeof(X))] names a configuration of the original type,
+    /// which EF Core rejects for the readonly type: it is emitted only for a configuration that has a readonly counterpart
+    /// (<see cref="EntityTypeConfigurationAttribute"/>), and reported otherwise.
+    /// </summary>
+    private IEnumerable<AttributeData> TypeAttributes(INamedTypeSymbol type, string readonlyName, Action<Diagnostic> reportDiagnostic)
+    {
+        foreach (var attribute in type.GetAttributes())
+        {
+            if (!IsEntityTypeConfigurationAttribute(attribute))
+            {
+                yield return attribute;
+            }
+            else if (attribute.ConstructorArguments.FirstOrDefault().Value is not ITypeSymbol configuration || !TryGetReadonlyName(configuration, out _))
+            {
+                var configurationName = attribute.ConstructorArguments.FirstOrDefault().Value is ITypeSymbol named ? named.ToDisplayString() : "?";
+                reportDiagnostic(Diagnostic.Create(DiagnosticDescriptors.ExternalEntityTypeConfiguration, Location.None,
+                    type.ToDisplayString(), configurationName, readonlyName));
+            }
+        }
+    }
+
+    private string EntityTypeConfigurationAttribute(INamedTypeSymbol type)
+    {
+        var attribute = type.GetAttributes().FirstOrDefault(IsEntityTypeConfigurationAttribute);
+        return attribute?.ConstructorArguments.FirstOrDefault().Value is ITypeSymbol configuration && TryGetReadonlyName(configuration, out _)
+            ? $"    [global::Microsoft.EntityFrameworkCore.EntityTypeConfigurationAttribute(typeof({Render(configuration)}))]" + Environment.NewLine
+            : "";
+    }
+
+    /// <summary>EF Core and data-annotation attributes ([Key], [MaxLength], [Owned], ...), written fully qualified.</summary>
+    private static string Attributes(IEnumerable<AttributeData> attributes, string indent)
+    {
+        var builder = new StringBuilder();
+        foreach (var attribute in attributes)
+        {
+            var attributeNamespace = attribute.AttributeClass?.ContainingNamespace?.ToDisplayString();
+            if (attributeNamespace == null || !CopiedAttributeNamespaces.Contains(attributeNamespace))
+            {
+                continue;
+            }
+
+            var arguments = attribute.ConstructorArguments.Select(argument => argument.ToCSharpString())
+                .Concat(attribute.NamedArguments.Select(argument => $"{argument.Key} = {argument.Value.ToCSharpString()}"))
+                .ToList();
+            builder.Append(indent).Append('[').Append(attribute.AttributeClass.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat));
+            if (arguments.Count > 0)
+            {
+                builder.Append('(').Append(string.Join(", ", arguments)).Append(')');
+            }
+
+            builder.AppendLine("]");
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>The user's own part of the partial readonly type, if they declared one in the generated namespace.</summary>
+    private INamedTypeSymbol FindUserPart(string readonlyName, int arity) =>
+        _compilation.GetTypeByMetadataName($"{_namespace}.{readonlyName}{(arity > 0 ? "`" + arity : "")}");
+
+    /// <summary>The field configured for a property with <c>HasField("...")</c> or <c>[BackingField("...")]</c>.</summary>
+    private string ConfiguredField(INamedTypeSymbol type, IPropertySymbol property)
+    {
+        if (_configuredFields.TryGetValue($"{GetFullMetadataName(type.OriginalDefinition)}.{property.Name}", out var field))
+        {
+            return field;
+        }
+
+        return property.GetAttributes()
+            .Where(attribute => attribute.AttributeClass is { Name: "BackingFieldAttribute" } attributeClass
+                                && attributeClass.ContainingNamespace?.ToDisplayString() == "Microsoft.EntityFrameworkCore")
+            .Select(attribute => attribute.ConstructorArguments.FirstOrDefault().Value as string)
+            .FirstOrDefault(name => name != null);
+    }
+
+    /// <summary>
+    /// Fields configured in the context and configurations: <c>Navigation(o =&gt; o.Lines).HasField("_items")</c>,
+    /// <c>Property("Number").HasField("number")</c> and the like, for members of entities from other assemblies.
+    /// </summary>
+    private void FindConfiguredFields(IEnumerable<SyntaxNode> syntaxNodes)
+    {
+        foreach (var syntax in syntaxNodes)
+        {
+            var semanticModel = _compilation.GetSemanticModel(syntax.SyntaxTree);
+            foreach (var invocation in MemberTransferPlan.Operations(syntax, semanticModel).SelectMany(o => o.DescendantsAndSelf()).OfType<IInvocationOperation>())
+            {
+                if (invocation.TargetMethod.Name != "HasField"
+                    || invocation.TargetMethod.ContainingNamespace?.ToDisplayString().StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal) != true
+                    || invocation.Arguments.FirstOrDefault()?.Value.ConstantValue is not { HasValue: true, Value: string field })
+                {
+                    continue;
+                }
+
+                for (var receiver = invocation.Instance as IInvocationOperation; receiver != null; receiver = receiver.Instance as IInvocationOperation)
+                {
+                    if (ConfiguredProperty(receiver) is { } property)
+                    {
+                        if (IsExternal(property.ContainingType))
+                        {
+                            _configuredFields[$"{GetFullMetadataName(property.ContainingType.OriginalDefinition)}.{property.Name}"] = field;
+                        }
+
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>The property a builder call configures: by lambda (<c>o =&gt; o.Lines</c>) or by name (<c>"Lines"</c>).</summary>
+    private static IPropertySymbol ConfiguredProperty(IInvocationOperation invocation)
+    {
+        foreach (var argument in invocation.Arguments)
+        {
+            var value = argument.Value;
+            while (value is IConversionOperation or IDelegateCreationOperation)
+            {
+                value = value is IConversionOperation conversion ? conversion.Operand : ((IDelegateCreationOperation)value).Target;
+            }
+
+            if (value is IAnonymousFunctionOperation lambda
+                && lambda.Body.Operations.LastOrDefault() is IReturnOperation { ReturnedValue: { } returned })
+            {
+                while (returned is IConversionOperation conversion)
+                {
+                    returned = conversion.Operand;
+                }
+
+                return returned is IPropertyReferenceOperation { Instance: IParameterReferenceOperation } reference ? reference.Property : null;
+            }
+
+            // Property("Number") on EntityTypeBuilder<TEntity> or OwnedNavigationBuilder<TOwner, TDependent>.
+            if (value.ConstantValue is { HasValue: true, Value: string name }
+                && invocation.Instance?.Type is INamedTypeSymbol { IsGenericType: true } builder
+                && builder.TypeArguments.Last() is INamedTypeSymbol entityType)
+            {
+                for (var type = entityType; type != null; type = type.BaseType)
+                {
+                    if (type.GetMembers(name).OfType<IPropertySymbol>().FirstOrDefault() is { } property)
+                    {
+                        return property;
+                    }
+                }
+
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    private static readonly HashSet<string> MemberByNameMethods = new(StringComparer.Ordinal)
+    {
+        "Property", "Navigation", "HasOne", "HasMany", "OwnsOne", "OwnsMany", "ComplexProperty", "PrimitiveCollection", "Ignore",
+    };
+
+    /// <summary>The string argument of an EF builder call that names a member of the configured entity.</summary>
+    private static IOperation MemberName(IInvocationOperation invocation)
+        => MemberByNameMethods.Contains(invocation.TargetMethod.Name)
+           && invocation.TargetMethod.ContainingNamespace?.ToDisplayString().StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal) == true
+            ? invocation.Arguments.Select(a => a.Value).FirstOrDefault(v => v.ConstantValue is { HasValue: true, Value: string })
+            : null;
+
+    /// <summary>Members of entities from other assemblies that readonly contexts and configurations reference.</summary>
+    private Dictionary<string, Location> FindReferencedExternalMembers(IEnumerable<SyntaxNode> syntaxNodes)
+    {
+        var result = new Dictionary<string, Location>(StringComparer.Ordinal);
+        foreach (var syntax in syntaxNodes)
+        {
+            var semanticModel = _compilation.GetSemanticModel(syntax.SyntaxTree);
+            foreach (var operation in MemberTransferPlan.Operations(syntax, semanticModel).SelectMany(o => o.DescendantsAndSelf()))
+            {
+                var (property, referenceSyntax) = operation switch
+                {
+                    IPropertyReferenceOperation reference => (reference.Property, reference.Syntax),
+                    // Property("Gross"), Ignore("Gross"): a member named by a string is referenced too.
+                    IInvocationOperation invocation when MemberName(invocation) is { } name => (ConfiguredProperty(invocation), name.Syntax),
+                    _ => (null, null),
+                };
+
+                if (property != null && IsExternal(property.ContainingType))
+                {
+                    var key = $"{GetFullMetadataName(property.ContainingType.OriginalDefinition)}.{property.Name}";
+                    if (!result.ContainsKey(key))
+                    {
+                        result[key] = referenceSyntax!.GetLocation();
+                    }
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private static string Indent(string text) => string.Concat(text.Split('\n').Select(line => line.Length == 0 ? "" : "    " + line.TrimEnd('\r') + "\n"));
+
+    private static string Escape(string name) => SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None ? "@" + name : name;
+
+    /// <summary>The name <see cref="Compilation.GetTypeByMetadataName"/> takes: namespace, nesting with '+', generic arity.</summary>
+    public static string GetFullMetadataName(ITypeSymbol type)
+    {
+        var name = type.MetadataName;
+        for (var containing = type.ContainingType; containing != null; containing = containing.ContainingType)
+        {
+            name = containing.MetadataName + "+" + name;
+        }
+
+        var containingNamespace = type.ContainingNamespace;
+        return containingNamespace == null || containingNamespace.IsGlobalNamespace ? name : containingNamespace.ToDisplayString() + "." + name;
+    }
+}
