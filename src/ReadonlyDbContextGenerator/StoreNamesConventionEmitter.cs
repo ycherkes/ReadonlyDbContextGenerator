@@ -363,6 +363,15 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                    if (!ReferenceEquals(member, property)) return true;");
             builder.AppendLine("                }");
             builder.AppendLine();
+            builder.AppendLine("                // Shadow keys already restored keep their readonly property names: their columns hold the original names.");
+            builder.AppendLine("                foreach (var type in entityType.GetRootType().GetDerivedTypesInclusive())");
+            builder.AppendLine("                {");
+            builder.AppendLine("                    foreach (var other in type.GetDeclaredProperties())");
+            builder.AppendLine("                    {");
+            builder.AppendLine("                        if (!ReferenceEquals(other, property) && other.GetColumnName() == name) return true;");
+            builder.AppendLine("                    }");
+            builder.AppendLine("                }");
+            builder.AppendLine();
             builder.AppendLine("                return entityType.ClrType.GetMember(name, global::System.Reflection.BindingFlags.Instance | global::System.Reflection.BindingFlags.Public | global::System.Reflection.BindingFlags.NonPublic).Length > 0;");
             builder.AppendLine("            }");
             builder.AppendLine();

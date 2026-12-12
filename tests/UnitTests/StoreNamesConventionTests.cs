@@ -113,6 +113,19 @@ namespace UnitTests
         public string StoreBookId { get; set; } = "";
     }
 
+    /// <summary>Two relationships to one principal without navigations on the dependent: two numbered shadow keys.</summary>
+    public sealed class StoreLetter
+    {
+        public int Id { get; set; }
+    }
+
+    public sealed class StoreAuthor
+    {
+        public int Id { get; set; }
+        public List<StoreLetter> Sent { get; set; } = new();
+        public List<StoreLetter> Received { get; set; } = new();
+    }
+
     public sealed class StoreInvoice
     {
         public int Id { get; set; }
@@ -139,6 +152,11 @@ namespace UnitTests
             modelBuilder.Entity<StoreTicket>().ToTable("ReadOnlyStoreTicket").OwnsOne(t => t.Seat);
             modelBuilder.Entity<StoreArticle>().HasMany(a => a.Topics).WithMany(t => t.Articles).UsingEntity("ReadOnlyStoreArticleReadOnlyStoreTopic");
             modelBuilder.Entity<StoreRefund>();
+            modelBuilder.Entity<StoreAuthor>(author =>
+            {
+                author.HasMany(a => a.Sent).WithOne();
+                author.HasMany(a => a.Received).WithOne();
+            });
             modelBuilder.Entity<StoreGift>().HasOne<StoreBook>().WithMany();
             modelBuilder.Entity<StoreParcel>(parcel =>
             {
@@ -187,6 +205,11 @@ namespace UnitTests
             Assert.Contains("StoreInvoice.AccountReadOnlyStoreAccountId", expected);
             Assert.Contains("StoreRefund.AccountReadOnlyStoreAccountId1", expected);
             Assert.Contains("StoreGift.StoreBookId1", expected);
+            Assert.Equal(3, expected.Count(column => column.StartsWith("StoreLetter.", StringComparison.Ordinal)));
+            foreach (var navigation in new[] { "Sent", "Received" })
+            {
+                Assert.Equal(ForeignKeyColumn(original.Model, navigation), ForeignKeyColumn(readOnly.Model, navigation));
+            }
             Assert.Contains("StoreInvoice.StoreVendorId", expected);
             Assert.Equal(expected, Describe(readOnly.Model));
         }
@@ -333,6 +356,10 @@ namespace UnitTests
             Assert.Contains("public sealed partial class ReadOnlyCardPayment : ReadOnlyPayment", result.GeneratedSource("ReadOnlyCardPayment.g.cs"));
             Assert.Contains("HasValue(typeof(ReadOnlyCardPayment), \"card\")", result.GeneratedSource("App_ReadOnlyPaymentConfiguration.g.cs"));
         }
+
+        private static string? ForeignKeyColumn(IModel model, string navigation) =>
+            model.GetEntityTypes().Single(entityType => entityType.ClrType.Name.EndsWith("StoreAuthor", StringComparison.Ordinal))
+                .FindNavigation(navigation)!.ForeignKey.Properties[0].GetColumnName();
 
         private static List<string> Describe(IModel model)
         {
