@@ -106,6 +106,13 @@ namespace UnitTests
         public string AccountReadOnlyStoreAccountId { get; set; } = "";
     }
 
+    /// <summary>A CLR property takes the name of the original shadow foreign key only, so only the original key is numbered.</summary>
+    public sealed class StoreGift
+    {
+        public int Id { get; set; }
+        public string StoreBookId { get; set; } = "";
+    }
+
     public sealed class StoreInvoice
     {
         public int Id { get; set; }
@@ -132,6 +139,7 @@ namespace UnitTests
             modelBuilder.Entity<StoreTicket>().ToTable("ReadOnlyStoreTicket").OwnsOne(t => t.Seat);
             modelBuilder.Entity<StoreArticle>().HasMany(a => a.Topics).WithMany(t => t.Articles).UsingEntity("ReadOnlyStoreArticleReadOnlyStoreTopic");
             modelBuilder.Entity<StoreRefund>();
+            modelBuilder.Entity<StoreGift>().HasOne<StoreBook>().WithMany();
             modelBuilder.Entity<StoreParcel>(parcel =>
             {
                 parcel.Property(p => p.Id).HasColumnName("ReadOnlyStoreParcelId");
@@ -176,6 +184,7 @@ namespace UnitTests
             Assert.Contains("ReadOnlyStoreArticleReadOnlyStoreTopic.ArticlesId", expected);
             Assert.Contains("StoreInvoice.AccountReadOnlyStoreAccountId", expected);
             Assert.Contains("StoreRefund.AccountReadOnlyStoreAccountId1", expected);
+            Assert.Contains("StoreGift.StoreBookId1", expected);
             Assert.Contains("StoreInvoice.StoreVendorId", expected);
             Assert.Equal(expected, Describe(readOnly.Model));
         }
