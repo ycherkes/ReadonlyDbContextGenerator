@@ -10,10 +10,10 @@ using ReadonlyDbContextGenerator.Design;
 namespace UnitTests;
 
 /// <summary>
-/// The EF model manifest (<c>{Context}.readonlymodel.json</c>) written by ReadonlyDbContextGenerator.Design from the real
-/// model, and read by the generator as an additional file. The domain is in another assembly, where the generator can
-/// only infer from names: a navigation over a field that EF Core finds only through <c>HasField("items")</c> is invisible
-/// without the manifest.
+/// The EF model manifest (<c>{Namespace}.{Context}.readonlymodel.json</c>) written by ReadonlyDbContextGenerator.Design
+/// from the real model, and read by the generator as an additional file. The domain is in another assembly, where the
+/// generator reads <c>HasField("items")</c> with a constant name and otherwise infers from names: a field named by a value
+/// it cannot evaluate (here a static readonly string, as in configuration it does not see) is invisible without the manifest.
 /// </summary>
 public class ModelManifestTests
 {
@@ -93,10 +93,16 @@ public class ModelManifestTests
                 protected override void OnModelCreating(ModelBuilder b)
                 {
                     b.Entity<Order>().HasMany(o => o.Lines).WithOne().HasForeignKey("OrderId");
-                    b.Entity<Order>().Navigation(o => o.Lines).HasField("items");
+                    b.Entity<Order>().Navigation(o => o.Lines).HasField(Fields.Items);
                     b.Entity<Basket>().HasMany(o => o.Lines).WithOne().HasForeignKey("BasketId");
-                    b.Entity<Basket>().Navigation(o => o.Lines).HasField("lineItems");
+                    b.Entity<Basket>().Navigation(o => o.Lines).HasField(Fields.LineItems);
                 }
+            }
+
+            public static class Fields
+            {
+                public static readonly string Items = "items";
+                public static readonly string LineItems = "lineItems";
             }
 
             public static class Seed
@@ -171,6 +177,18 @@ public class ModelManifestTests
 
         Assert.Equal("A-1:X,A-1:Y,ann:Z", read);
         GC.KeepAlive(domain);
+    }
+
+    [Fact]
+    public void HasFieldWithAConstantNameIsUsedWithoutAManifest()
+    {
+        var infrastructure = Infrastructure.Replace("HasField(Fields.Items)", "HasField(\"items\")").Replace("HasField(Fields.LineItems)", "HasField(\"lineItems\")");
+
+        var (result, _) = Generate(infrastructure, "ConstantHasField");
+
+        Assert.Contains("Lines => items;", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+        Assert.Contains("Lines => lineItems;", result.GeneratedSource("ReadOnlyBasket.g.cs"));
+        Assert.DoesNotContain(result.Diagnostics, d => d.Id == "RDCTX004");
     }
 
     [Fact]

@@ -39,6 +39,7 @@ internal sealed class ExternalEntityEmitter
     private readonly string _namespace;
     private readonly Dictionary<string, Location> _referencedMembers;
     private readonly ModelManifestSet _manifests;
+    private readonly Dictionary<string, string> _configuredFields = new(StringComparer.Ordinal);
     private readonly HashSet<IAssemblySymbol> _reportedReferenceAssemblies = new(SymbolEqualityComparer.Default);
 
     public ExternalEntityEmitter(Compilation compilation, IReadOnlyDictionary<ITypeSymbol, string> generatedTypeNames,
@@ -52,7 +53,9 @@ internal sealed class ExternalEntityEmitter
         _readonlyNameByMetadataName = generatedTypeNames.ToDictionary(pair => GetFullMetadataName(pair.Key), pair => pair.Value, StringComparer.Ordinal);
         _classifier = classifier;
         _namespace = generatedNamespace;
-        _referencedMembers = FindReferencedExternalMembers(contextAndConfigurationSyntax);
+        var syntaxNodes = contextAndConfigurationSyntax.ToList();
+        _referencedMembers = FindReferencedExternalMembers(syntaxNodes);
+        FindConfiguredFields(syntaxNodes);
     }
 
     public static bool IsExternal(ITypeSymbol type) => type.DeclaringSyntaxReferences.Length == 0;
@@ -78,10 +81,11 @@ internal sealed class ExternalEntityEmitter
         var fields = view.GetMembers().OfType<IFieldSymbol>().Where(field => !field.IsStatic && !field.IsConst && !field.IsImplicitlyDeclared).ToList();
         var members = new StringBuilder();
 
-        // EF Core materializes the entity through a parameterless constructor and the property accessors.
+        // EF Core materializes the entity through a parameterless constructor and the property accessors. Readonly
+        // counterparts of derived types call it, so it is private only in sealed types.
         if (userPart == null || !userPart.InstanceConstructors.Any(c => c.Parameters.Length == 0 && !c.IsImplicitlyDeclared))
         {
-            members.AppendLine($"    {(view.IsAbstract ? "protected" : "private")} {readonlyName}() {{ }}");
+            members.AppendLine($"    {(view.IsSealed ? "private" : "protected")} {readonlyName}() {{ }}");
         }
 
         foreach (var field in fields.Where(field => !field.Name.StartsWith("<", StringComparison.Ordinal) && !userMembers.Contains(field.Name)))
@@ -142,10 +146,10 @@ internal sealed class ExternalEntityEmitter
             return $"{accessibility} {propertyType} {name} {accessors}";
         }
 
-        // A property over the field a model manifest names (HasField("items")), or over a field EF Core finds by
-        // convention (_lines, _Lines, m_lines, m_Lines, lines).
-        var backingField = _manifests.FieldOf(type, property.Name) is { } manifestField
-            ? fields.FirstOrDefault(f => f.Name == manifestField) ?? FindInheritedField(type, manifestField)
+        // A property over the field a model manifest names, a field configured explicitly (HasField, [BackingField]),
+        // or one EF Core finds by convention (_lines, _Lines, m_lines, m_Lines, lines).
+        var backingField = (_manifests.FieldOf(type, property.Name) ?? ConfiguredField(type, property)) is { } knownField
+            ? fields.FirstOrDefault(f => f.Name == knownField) ?? FindInheritedField(type, knownField)
             : null;
         backingField ??= BackingFieldCandidates(property.Name).Select(candidate => fields.FirstOrDefault(f => f.Name == candidate)).FirstOrDefault(f => f != null);
         if (backingField != null)
@@ -332,6 +336,97 @@ internal sealed class ExternalEntityEmitter
     /// <summary>The user's own part of the partial readonly type, if they declared one in the generated namespace.</summary>
     private INamedTypeSymbol FindUserPart(string readonlyName, int arity) =>
         _compilation.GetTypeByMetadataName($"{_namespace}.{readonlyName}{(arity > 0 ? "`" + arity : "")}");
+
+    /// <summary>The field configured for a property with <c>HasField("...")</c> or <c>[BackingField("...")]</c>.</summary>
+    private string ConfiguredField(INamedTypeSymbol type, IPropertySymbol property)
+    {
+        if (_configuredFields.TryGetValue($"{GetFullMetadataName(type.OriginalDefinition)}.{property.Name}", out var field))
+        {
+            return field;
+        }
+
+        return property.GetAttributes()
+            .Where(attribute => attribute.AttributeClass is { Name: "BackingFieldAttribute" } attributeClass
+                                && attributeClass.ContainingNamespace?.ToDisplayString() == "Microsoft.EntityFrameworkCore")
+            .Select(attribute => attribute.ConstructorArguments.FirstOrDefault().Value as string)
+            .FirstOrDefault(name => name != null);
+    }
+
+    /// <summary>
+    /// Fields configured in the context and configurations: <c>Navigation(o =&gt; o.Lines).HasField("_items")</c>,
+    /// <c>Property("Number").HasField("number")</c> and the like, for members of entities from other assemblies.
+    /// </summary>
+    private void FindConfiguredFields(IEnumerable<SyntaxNode> syntaxNodes)
+    {
+        foreach (var syntax in syntaxNodes)
+        {
+            var semanticModel = _compilation.GetSemanticModel(syntax.SyntaxTree);
+            foreach (var invocation in MemberTransferPlan.Operations(syntax, semanticModel).SelectMany(o => o.DescendantsAndSelf()).OfType<IInvocationOperation>())
+            {
+                if (invocation.TargetMethod.Name != "HasField"
+                    || invocation.TargetMethod.ContainingNamespace?.ToDisplayString().StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal) != true
+                    || invocation.Arguments.FirstOrDefault()?.Value.ConstantValue is not { HasValue: true, Value: string field })
+                {
+                    continue;
+                }
+
+                for (var receiver = invocation.Instance as IInvocationOperation; receiver != null; receiver = receiver.Instance as IInvocationOperation)
+                {
+                    if (ConfiguredProperty(receiver) is { } property)
+                    {
+                        if (IsExternal(property.ContainingType))
+                        {
+                            _configuredFields[$"{GetFullMetadataName(property.ContainingType.OriginalDefinition)}.{property.Name}"] = field;
+                        }
+
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>The property a builder call configures: by lambda (<c>o =&gt; o.Lines</c>) or by name (<c>"Lines"</c>).</summary>
+    private static IPropertySymbol ConfiguredProperty(IInvocationOperation invocation)
+    {
+        foreach (var argument in invocation.Arguments)
+        {
+            var value = argument.Value;
+            while (value is IConversionOperation or IDelegateCreationOperation)
+            {
+                value = value is IConversionOperation conversion ? conversion.Operand : ((IDelegateCreationOperation)value).Target;
+            }
+
+            if (value is IAnonymousFunctionOperation lambda
+                && lambda.Body.Operations.LastOrDefault() is IReturnOperation { ReturnedValue: { } returned })
+            {
+                while (returned is IConversionOperation conversion)
+                {
+                    returned = conversion.Operand;
+                }
+
+                return returned is IPropertyReferenceOperation { Instance: IParameterReferenceOperation } reference ? reference.Property : null;
+            }
+
+            // Property("Number") on EntityTypeBuilder<TEntity> or OwnedNavigationBuilder<TOwner, TDependent>.
+            if (value.ConstantValue is { HasValue: true, Value: string name }
+                && invocation.Instance?.Type is INamedTypeSymbol { IsGenericType: true } builder
+                && builder.TypeArguments.Last() is INamedTypeSymbol entityType)
+            {
+                for (var type = entityType; type != null; type = type.BaseType)
+                {
+                    if (type.GetMembers(name).OfType<IPropertySymbol>().FirstOrDefault() is { } property)
+                    {
+                        return property;
+                    }
+                }
+
+                return null;
+            }
+        }
+
+        return null;
+    }
 
     /// <summary>Members of entities from other assemblies that readonly contexts and configurations reference.</summary>
     private Dictionary<string, Location> FindReferencedExternalMembers(IEnumerable<SyntaxNode> syntaxNodes)

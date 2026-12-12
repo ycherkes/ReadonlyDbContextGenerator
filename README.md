@@ -84,7 +84,7 @@ Methods are copied to readonly entities only when copied code needs them; behavi
 
 EF Core derives some store names from type names: the table of an entity without a `DbSet`, default discriminator values, shadow foreign keys of relationships without a navigation (`HasOne<Customer>().WithMany()` gives `CustomerId`), implicit many-to-many join tables, and columns it prefixes with the type name to resolve a clash between TPH siblings. Readonly types are named `ReadOnlyX`, so every readonly context gets a model finalizing convention (`{ReadOnlyContext}.StoreNames.g.cs`) that restores the original names. It changes only names that are not configured explicitly, so `ToTable`, `HasColumnName`, `HasValue` and `HasForeignKey("...")` are kept as written.
 
-Names EF Core builds from navigation names (column prefixes of owned types, foreign keys named after a navigation) are left as they are, because navigations keep their names, even when a navigation is named like a readonly type (`ReadOnlyAddress`).
+Names EF Core builds from navigation names (column prefixes of owned types, foreign keys named after a navigation) are left as they are, because navigations keep their names, even when a navigation is named like a readonly type (`ReadOnlyAddress`). Foreign key names are rebuilt the way EF Core builds them, from the original type name and the principal key's name (`Customer` with key `CustomerId` gives `CustomerId`). Column names configured for one table (`ToTable("Orders", t => t.Property(...).HasColumnName(...))`) are explicit and kept.
 
 The convention is registered in `ConfigureConventions`: the generated context overrides it, or, when your context overrides it, the copied override registers the convention at the end. It needs EF Core 7 or later; with older versions warning `RDCTX005` asks you to configure these names explicitly. Without a relational provider only discriminator values are restored.
 
@@ -93,7 +93,7 @@ The convention is registered in `ConfigureConventions`: the generated context ov
 Entities may be declared in another project than the `DbContext`, such as a Clean Architecture `Domain` project. The generator has no source for them, so their readonly counterparts are built from the referenced assembly's metadata:
 
 - stored properties keep their accessors (setters become `init`), nullability and EF Core or data-annotation attributes ([Key], [MaxLength], [Owned], ...);
-- encapsulated collections become `IReadOnlyCollection<ReadOnlyX>` over their backing field (`_lines`), and private fields are kept for `HasField` and `Property("_x")`;
+- encapsulated collections become `IReadOnlyCollection<ReadOnlyX>` over their backing field: one EF Core finds by convention (`_lines`) or one configured with `HasField("_items")` or `[BackingField]`; private fields are kept for `HasField` and `Property("_x")`;
 - base classes such as `Entity<TId>` are generated as well, and converted types (ids, smart enums) keep their original type;
 - behaviour is not: method and computed-property bodies exist only as IL. A computed property that the readonly context or a configuration references (for example `Ignore(o => o.Gross)`) gets a getter that throws `NotSupportedException`, reported with warning `RDCTX004`.
 
@@ -114,7 +114,7 @@ Members declared there are not generated.
 
 ## EF model manifest (optional)
 
-Without help, the generator infers from names how EF Core maps an entity from another project: an auto-property is stored data, `_lines` backs `Lines`, a type in `HasConversion` is a scalar. The optional package `ReadonlyDbContextGenerator.Design` (EF Core 8 or later) writes what the real model maps, so nothing is inferred:
+Without help, the generator infers how EF Core maps an entity from another project from names and from the configuration it sees in the project: an auto-property is stored data, `_lines` or a field named in `HasField("_items")` backs `Lines`, a type in `HasConversion` is a scalar. The optional package `ReadonlyDbContextGenerator.Design` (EF Core 8 or later) writes what the real model maps, so nothing is inferred:
 
 ```shell
 dotnet add package ReadonlyDbContextGenerator.Design
@@ -123,7 +123,7 @@ dotnet ef migrations add AddOrders
 
 Every `dotnet ef migrations add` and `remove` then also writes `{Namespace}.{Context}.readonlymodel.json` to the project directory of the context. Commit it with the migration. The manifest lists, for every entity type, the properties, navigations and complex properties EF Core maps, the fields it uses for them (`HasField("items")`) and which properties are stored through a value conversion. The generator reads it as an additional file (the package adds `*.readonlymodel.json` to `AdditionalFiles`) and uses it for:
 
-- the fields behind properties of entities from other assemblies, also when their names do not follow EF Core conventions;
+- the fields behind properties of entities from other assemblies, also when their names follow no EF Core convention and are configured where the generator does not look (a base context, a convention, a name that is not a constant);
 - types stored through a value conversion configured where the generator does not look (a base context, a convention in another assembly);
 - entity types the code does not name.
 
