@@ -96,6 +96,12 @@ public class ModelManifestTests
                 public Location Site { get; private set; } = null!;
             }
 
+            public class AuditEntry : Entity
+            {
+                private string actionValue = "";
+                public string Action => actionValue;
+            }
+
             public class Settings : Entity
             {
                 private readonly Dictionary<string, object?> values = new();
@@ -430,6 +436,23 @@ public class ModelManifestTests
         Assert.True(manifest.Contains("\"kind\": \"indexer\"") && manifest.Contains("\"name\": \"Extra\""), manifest);
         var (result, _) = Generate(Infrastructure, "IndexerManifest", ("ShopContext.readonlymodel.json", manifest));
         Assert.DoesNotContain(result.Diagnostics, d => d.Id is "RDCTX006" or "RDCTX007");
+    }
+
+    [Fact]
+    public void SharedTypeEntitiesWithAClrTypeAreWrittenAndPropertyBagsAreNot()
+    {
+        var domain = LoadDomain();
+        var modelBuilder = Microsoft.EntityFrameworkCore.Metadata.Conventions.SqliteConventionSetBuilder.CreateModelBuilder();
+        modelBuilder.SharedTypeEntity("Audit", domain.GetType("Shop.Domain.AuditEntry", throwOnError: true)!, audit => audit.Property("Action").HasField("actionValue"));
+        modelBuilder.SharedTypeEntity<Dictionary<string, object>>("Bag", bag => bag.Property<int>("Id"));
+        using var context = new DbContext(new DbContextOptionsBuilder().UseSqlite("Data Source=:memory:").Options);
+        var model = Microsoft.EntityFrameworkCore.Infrastructure.AccessorExtensions.GetService<Microsoft.EntityFrameworkCore.Infrastructure.IModelRuntimeInitializer>(context)
+            .Initialize(modelBuilder.FinalizeModel(), designTime: true);
+
+        var manifest = ReadonlyModelManifest.ToJson(model, typeof(ModelManifestTests));
+
+        Assert.True(manifest.Contains("\"clrType\": \"Shop.Domain.AuditEntry\"") && manifest.Contains("\"field\": \"actionValue\""), manifest);
+        Assert.DoesNotContain("System.Collections.Generic.Dictionary", manifest);
     }
 
     [Fact]

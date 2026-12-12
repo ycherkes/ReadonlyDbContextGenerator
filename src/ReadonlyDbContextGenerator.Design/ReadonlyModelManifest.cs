@@ -62,11 +62,11 @@ public static class ReadonlyModelManifest
             writer.WriteNumber("formatVersion", FormatVersion);
             writer.WriteString("context", TypeName(contextType));
             writer.WriteStartArray("entityTypes");
-            // Property bags (join entities) have no CLR members. An owned type used by several ownerships is an entity type
-            // per ownership with a shared CLR type: its members are merged, and different mappings of one member are
-            // all written, so the generator reports them.
+            // Property bags (join entities) have no CLR members. A CLR type mapped by several entity types (an owned type
+            // used by several ownerships, SharedTypeEntity<AuditEntry>("Audit")) is written once: its members are merged,
+            // and different mappings of one member are all written, so the generator reports them.
             foreach (var group in model.GetEntityTypes()
-                         .Where(entityType => !entityType.HasSharedClrType || entityType.FindOwnership() != null)
+                         .Where(entityType => !entityType.IsPropertyBag)
                          .GroupBy(entityType => entityType.ClrType)
                          .OrderBy(group => TypeName(group.Key), StringComparer.Ordinal))
             {
@@ -169,7 +169,7 @@ public static class ReadonlyModelManifest
             member.FieldInfo?.Name,
             TypeName(clrType),
             converted,
-            target != null && (!target.HasSharedClrType || target.FindOwnership() != null) ? TypeName(target.ClrType) : null,
+            target is { IsPropertyBag: false } ? TypeName(target.ClrType) : null,
             collection);
     }
 
