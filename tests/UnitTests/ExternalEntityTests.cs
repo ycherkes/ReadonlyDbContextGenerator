@@ -118,6 +118,20 @@ public class ExternalEntityTests
         Assert.Contains("public decimal Gross => throw new global::System.NotSupportedException(", result.GeneratedSource("ReadOnlyOrder.g.cs"));
     }
 
+    [Theory]
+    [InlineData("b.Entity<Order>().Ignore(\"Gross\");")]
+    [InlineData("b.Entity<Order>().Property(\"Gross\");")]
+    [InlineData("b.Entity<Order>(o => o.Property(\"Gross\"));")]
+    public void ComputedPropertyConfiguredByNameThrowsAndIsReported(string configuration)
+    {
+        var (result, _) = Generate(Context(configuration));
+
+        var warning = Assert.Single(result.Diagnostics, d => d.Id == "RDCTX004");
+        Assert.Contains("Shop.Domain.Order.Gross", warning.GetMessage());
+        Assert.Equal("\"Gross\"", warning.Location.SourceTree!.GetText().ToString(warning.Location.SourceSpan));
+        Assert.Contains("public decimal Gross => throw new global::System.NotSupportedException(", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+    }
+
     [Fact]
     public void MembersTheUserDeclaresInAPartialReadonlyTypeAreNotGenerated()
     {
