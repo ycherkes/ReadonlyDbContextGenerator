@@ -56,6 +56,18 @@ namespace UnitTests
         public StoreSeat Seat { get; set; } = new();
     }
 
+    public sealed class StoreSize
+    {
+        public int Width { get; set; }
+    }
+
+    /// <summary>An owner whose key column is named explicitly like a readonly type name; its owned type shares that column.</summary>
+    public sealed class StoreParcel
+    {
+        public int Id { get; set; }
+        public StoreSize Size { get; set; } = new();
+    }
+
     public sealed class StoreBook
     {
         public int Id { get; set; }
@@ -97,6 +109,11 @@ namespace UnitTests
             modelBuilder.Entity<StoreBook>().ToTable("Books", t => t.Property(b => b.Title).HasColumnName("ReadOnlyStoreBookTitle"));
             modelBuilder.Entity<StoreAccount>().HasKey(a => a.ReadOnlyStoreAccountId);
             modelBuilder.Entity<StoreTicket>().ToTable("ReadOnlyStoreTicket").OwnsOne(t => t.Seat);
+            modelBuilder.Entity<StoreParcel>(parcel =>
+            {
+                parcel.Property(p => p.Id).HasColumnName("ReadOnlyStoreParcelId");
+                parcel.OwnsOne(p => p.Size);
+            });
             modelBuilder.SharedTypeEntity<Dictionary<string, object>>("ReadOnlyStoreBook", b =>
             {
                 b.Property<int>("Id");
@@ -131,6 +148,7 @@ namespace UnitTests
             Assert.Contains("StoreCustomer.ReadOnlyStoreLabelId", expected);
             Assert.Contains("Books.ReadOnlyStoreBookTitle", expected);
             Assert.Contains("ReadOnlyStoreTicket.Seat_Row", expected);
+            Assert.Equal(2, expected.Count(column => column == "StoreParcel.ReadOnlyStoreParcelId"));
             Assert.Contains("ReadOnlyStoreBook.Name", expected);
             Assert.Contains("StoreInvoice.AccountReadOnlyStoreAccountId", expected);
             Assert.Contains("StoreInvoice.StoreVendorId", expected);
