@@ -94,6 +94,7 @@ Entities may be declared in another project than the `DbContext`, such as a Clea
 
 - stored properties keep their accessors (setters become `init`), nullability and EF Core or data-annotation attributes ([Key], [MaxLength], [Owned], ...);
 - encapsulated collections become `IReadOnlyCollection<ReadOnlyX>` over their backing field: one EF Core finds by convention (`_lines`) or one configured with `HasField("_items")` or `[BackingField]`; private fields are kept for `HasField` and `Property("_x")`;
+- `[EntityTypeConfiguration(typeof(OrderConfiguration))]` is not copied: the configuration configures `Order`, not `ReadOnlyOrder`. Warning `RDCTX010` reports it; configure the readonly type in the readonly context or in an `IEntityTypeConfiguration<ReadOnlyOrder>` of your own;
 - base classes such as `Entity<TId>` are generated as well, and converted types (ids, smart enums) keep their original type;
 - behaviour is not: method and computed-property bodies exist only as IL. A computed property that the readonly context or a configuration references (for example `Ignore(o => o.Gross)`) gets a getter that throws `NotSupportedException`, reported with warning `RDCTX004`.
 
