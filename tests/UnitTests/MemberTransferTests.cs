@@ -178,8 +178,10 @@ public class MemberTransferTests
     }
 
     [Fact]
-    public void MethodsCalledByConfigurationsAreCopied()
+    public void ConvertedTypesKeepTheirOriginalType()
     {
+        // A type stored through a value conversion is a scalar: no readonly twin, so its converter and its
+        // static factory keep matching the property type.
         var source = Entity("""
             private Order() { }
             public Order(Status status) { Status = status; }
@@ -192,16 +194,32 @@ public class MemberTransferTests
                 private Status(int value) { Value = value; }
                 public int Value { get; }
                 public static Status FromValue(int value) => Draft;
-                public void Unused() { }
             }
             """, onModelCreating: "protected override void OnModelCreating(ModelBuilder b) => b.Entity<Order>().Property(o => o.Status).HasConversion(s => s.Value, v => Status.FromValue(v));");
 
         var result = GeneratorHarness.RunAndAssertCompiles(source);
 
-        var status = result.GeneratedSource("ReadOnlyStatus.g.cs");
-        Assert.Contains("public static ReadOnlyStatus FromValue(int value)", status);
-        Assert.DoesNotContain("Unused", status);
-        Assert.Contains("ReadOnlyStatus.FromValue(v)", result.GeneratedSource("ReadOnlyApplicationContext.g.cs"));
+        Assert.DoesNotContain(result.GeneratedSources, s => s.HintName == "ReadOnlyStatus.g.cs");
+        Assert.Contains("public Status Status { get; private init; }", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+        Assert.Contains("v => Status.FromValue(v)", result.GeneratedSource("ReadOnlyApplicationContext.g.cs"));
+    }
+
+    [Fact]
+    public void MethodsCalledByConfigurationsAreCopied()
+    {
+        var source = Entity("""
+            public int Id { get; private set; }
+            public string Number { get; private set; } = "";
+            public static string Hidden() => "hidden";
+            public void Unused() { }
+            """, onModelCreating: "protected override void OnModelCreating(ModelBuilder b) => b.Entity<Order>().HasQueryFilter(o => o.Number != Order.Hidden());");
+
+        var result = GeneratorHarness.RunAndAssertCompiles(source);
+
+        var order = result.GeneratedSource("ReadOnlyOrder.g.cs");
+        Assert.Contains("public static string Hidden()", order);
+        Assert.DoesNotContain("Unused", order);
+        Assert.Contains("ReadOnlyOrder.Hidden()", result.GeneratedSource("ReadOnlyApplicationContext.g.cs"));
     }
 
     [Fact]
@@ -602,7 +620,7 @@ public class MemberTransferTests
 
         var order = GeneratorHarness.RunAndAssertCompiles(source).GeneratedSource("ReadOnlyOrder.g.cs");
 
-        Assert.Contains("public sealed class ReadOnlyOrder : IEquatable<ReadOnlyOrder>", order);
+        Assert.Contains("public sealed partial class ReadOnlyOrder : IEquatable<ReadOnlyOrder>", order);
         Assert.Contains("bool IEquatable<ReadOnlyOrder>.Equals(ReadOnlyOrder? other)", order);
     }
 
@@ -620,7 +638,7 @@ public class MemberTransferTests
         var result = GeneratorHarness.RunAndAssertCompiles(source);
 
         var order = result.GeneratedSource("ReadOnlyOrder.g.cs");
-        Assert.Matches(@"public sealed class ReadOnlyOrder\s*\{", order);
+        Assert.Matches(@"public sealed partial class ReadOnlyOrder\s*\{", order);
         Assert.DoesNotContain("IEquatable", order);
         Assert.DoesNotContain("bool Equals(object", order);
         Assert.Contains(result.Diagnostics, d => d.Id == "RDCTX003");
@@ -656,7 +674,7 @@ public class MemberTransferTests
 
         var result = GeneratorHarness.RunAndAssertCompiles([source], out var output);
 
-        Assert.Contains("public class ReadOnlyOrder : ReadOnlyAggregateRoot<Guid>", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+        Assert.Contains("public partial class ReadOnlyOrder : ReadOnlyAggregateRoot<Guid>", result.GeneratedSource("ReadOnlyOrder.g.cs"));
         Assert.Contains("ReadOnlyAggregateRoot<TId> : ReadOnlyEntity<TId>", result.GeneratedSource("ReadOnlyAggregateRoot.g.cs"));
         var id = output.GetTypeByMetadataName("Sample.Generated.ReadOnlyOrder")!.BaseType!.BaseType!.GetMembers("Id").OfType<IPropertySymbol>().Single();
         Assert.Equal("System.Guid", id.Type.ToDisplayString());

@@ -25,7 +25,12 @@ internal static class CodeGenerator
         // names (ReadOnlyX_Ns_Sub) instead of colliding. Registering configuration classes also makes
         // references to them (such as `new FooConfig()` inside OnModelCreating) point at the generated
         // readonly configuration classes instead of the originals.
-        var entityTypes = GetEntityTypes(info.Entities).ToList();
+        var contextAndConfigurationSyntax = info.DbContexts
+            .SelectMany(dbContext => dbContext.TypeSymbol.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax()))
+            .Concat(info.Configurations.Select(config => (SyntaxNode)config.SyntaxNode))
+            .ToList();
+        var classifier = EntityClassifier.Create(info.Entities, contextAndConfigurationSyntax, info.Compilation);
+        var entityTypes = GetEntityTypes(info.Entities, classifier).ToList();
         var generatedTypeNames = CreateGeneratedTypeNames(entityTypes
             .Concat(info.DbContexts.Select(dbContext => (ITypeSymbol)dbContext.TypeSymbol))
             .Concat(info.Configurations.Where(config => config.ConfigType != null).Select(config => (ITypeSymbol)config.ConfigType)));
@@ -47,10 +52,6 @@ internal static class CodeGenerator
 
         // Which methods are copied to the readonly entities: those that copied code needs (see MemberTransferPlan).
         // Contexts and configurations are starting points too, e.g. `OrderStatus.FromValue` in HasConversion.
-        var contextAndConfigurationSyntax = info.DbContexts
-            .SelectMany(dbContext => dbContext.TypeSymbol.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax()))
-            .Concat(info.Configurations.Select(config => (SyntaxNode)config.SyntaxNode))
-            .ToList();
         var transferPlan = MemberTransferPlan.Create(entityTypes, contextAndConfigurationSyntax, info.Compilation);
         var collectionsKeepingTheirType = FindCollectionsKeepingTheirType(entityTypes, contextAndConfigurationSyntax, transferPlan, info.Compilation);
         foreach (var blocked in transferPlan.Blocked)
@@ -73,7 +74,18 @@ internal static class CodeGenerator
         // that item and the others are still generated.
         var output = new IsolatedSourceOutput(context);
 
-        GenerateReadOnlyEntities(output, info, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType);
+        GenerateReadOnlyEntities(output, info, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier);
+
+        // Entities from other assemblies have no source: their readonly counterparts are built from metadata.
+        var externalEmitter = new ExternalEntityEmitter(info.Compilation, generatedTypeNames, classifier, commonNamespace, contextAndConfigurationSyntax);
+        foreach (var externalType in entityTypes.OfType<INamedTypeSymbol>().Where(ExternalEntityEmitter.IsExternal))
+        {
+            output.TryAdd(EntityItem(externalType), Location.None, () =>
+            {
+                var readonlyName = GetReadonlyTypeName(externalType, generatedTypeNames);
+                return [externalEmitter.Emit(externalType, readonlyName, $"{GetSourceHintName(externalType, readonlyName)}.g.cs", context.ReportDiagnostic)];
+            });
+        }
 
         foreach (var config in info.Configurations)
         {
@@ -148,7 +160,7 @@ internal static class CodeGenerator
         public string ElementTypeName { get; } = elementTypeName;
     }
 
-    private static IEnumerable<ITypeSymbol> GetEntityTypes(IReadOnlyList<EntityInfo> entities)
+    private static IEnumerable<ITypeSymbol> GetEntityTypes(IReadOnlyList<EntityInfo> entities, EntityClassifier classifier)
     {
         var discovered = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
         var pending = new Queue<ITypeSymbol>(entities.Select(entity => entity.Type));
@@ -162,13 +174,18 @@ internal static class CodeGenerator
             foreach (var property in type.GetMembers().OfType<IPropertySymbol>())
             {
                 var (target, _) = GetNavigationTargetType(property.Type);
-                if (target != null && IsEntityType(target, entities))
+                if (target != null && classifier.IsEntityType(target))
                     pending.Enqueue(target);
             }
 
             if (type is INamedTypeSymbol namedType)
             {
-                if (namedType.BaseType != null && SyntaxHelper.FindEntityClassOrInterface(namedType.BaseType) != null)
+                // Base classes from other assemblies are built from metadata for entities from other assemblies;
+                // an entity with source keeps only base classes with source.
+                var baseIsGenerated = ExternalEntityEmitter.IsExternal(namedType)
+                    ? classifier.IsGeneratedBaseType(namedType.BaseType)
+                    : namedType.BaseType != null && SyntaxHelper.FindEntityClassOrInterface(namedType.BaseType) != null;
+                if (baseIsGenerated)
                     pending.Enqueue(namedType.BaseType);
                 foreach (var interfaceType in namedType.Interfaces)
                     if (SyntaxHelper.FindEntityClassOrInterface(interfaceType) != null)
@@ -277,7 +294,11 @@ internal static class CodeGenerator
             .Distinct()
             .ToList();
 
-        allNamespaces.AddRange(info.Entities.Select(e => GetFullNamespaceName(e.SyntaxNode)));
+        // Entities from other assemblies count with the namespace of their type, so the generated namespace does not
+        // depend on which project the domain lives in.
+        allNamespaces.AddRange(info.Entities.Select(e => e.SyntaxNode != null
+            ? GetFullNamespaceName(e.SyntaxNode)
+            : e.Type.ContainingNamespace is { IsGlobalNamespace: false } ns ? ns.ToDisplayString() : null));
         allNamespaces.AddRange(info.Configurations.Select(c => GetFullNamespaceName(c.SyntaxNode)));
         var distinctNamespaces = allNamespaces.Where(n => n != null).Distinct().ToArray();
 
@@ -311,7 +332,8 @@ internal static class CodeGenerator
     }
 
     private static void GenerateReadOnlyEntities(IsolatedSourceOutput output, AggregatedInfo info, string commonNamespace,
-        Dictionary<ITypeSymbol, string> generatedTypeNames, MemberTransferPlan transferPlan, ISet<ISymbol> collectionsKeepingTheirType)
+        Dictionary<ITypeSymbol, string> generatedTypeNames, MemberTransferPlan transferPlan, ISet<ISymbol> collectionsKeepingTheirType,
+        EntityClassifier classifier)
     {
         var processedEntities = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
         var additionalEntitiesToProcess = new List<EntityInfo>();
@@ -342,7 +364,7 @@ internal static class CodeGenerator
                         SyntaxNode = declaration
                     };
                     var readonlyFileName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
-                    var readOnlyEntityCode = ModifyEntitySyntax(declarationInfo, declaration, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType);
+                    var readOnlyEntityCode = ModifyEntitySyntax(declarationInfo, declaration, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier);
                     var sourceHint = GetSourceHintName(entity.Type, readonlyFileName);
                     if (declarations.Length > 1)
                     {
@@ -372,7 +394,7 @@ internal static class CodeGenerator
                     output.TryAdd(EntityItem(entity.Type), GetIdentifierLocation(entity.SyntaxNode), () =>
                     {
                         var readonlyFileName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
-                        var readOnlyEntityCode = ModifyEntitySyntax(entity, entity.SyntaxNode!, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType);
+                        var readOnlyEntityCode = ModifyEntitySyntax(entity, entity.SyntaxNode!, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier);
                         return [($"{GetSourceHintName(entity.Type, readonlyFileName)}.g.cs", readOnlyEntityCode)];
                     });
                 }
@@ -850,7 +872,8 @@ internal static class CodeGenerator
         string commonNamespace,
         Dictionary<ITypeSymbol, string> generatedTypeNames,
         MemberTransferPlan transferPlan,
-        ISet<ISymbol> collectionsKeepingTheirType)
+        ISet<ISymbol> collectionsKeepingTheirType,
+        EntityClassifier classifier)
     {
 
         processedEntities.Add(entity.Type.OriginalDefinition);
@@ -912,7 +935,7 @@ internal static class CodeGenerator
                     var (navigationTargetSymbol, isCollection) = GetNavigationTargetType(propTypeSymbol);
                     navigationTargetSymbol ??= entity.NavigationProperties?.FirstOrDefault(p => p.Name == prop.Identifier.Text)?.Type;
 
-                    if (navigationTargetSymbol != null && IsEntityType(navigationTargetSymbol, allEntities))
+                    if (navigationTargetSymbol != null && classifier.IsEntityType(navigationTargetSymbol))
                     {
                         var isNullableReference =
                             (propTypeSymbol?.NullableAnnotation == NullableAnnotation.Annotated && propTypeSymbol.IsReferenceType)
@@ -1009,10 +1032,15 @@ internal static class CodeGenerator
             return constructor.WithIdentifier(ctorIdentifier);
         });
 
-        // Create a new class declaration with the updated name and members
+        // Create a new class declaration with the updated name and members. Readonly types are partial, so that
+        // members can be added by hand in the project that owns the readonly context.
         var newEntitySyntax = entitySyntax
             .WithIdentifier(newIdentifier)
             .WithMembers(SyntaxFactory.List(modifiedMembers));
+        if (!newEntitySyntax.Modifiers.Any(SyntaxKind.PartialKeyword))
+        {
+            newEntitySyntax = newEntitySyntax.AddModifiers(SyntaxFactory.Token(SyntaxKind.PartialKeyword));
+        }
 
         // Positional record parameters declare properties: their types are rewritten like property types.
         if (entitySyntax is RecordDeclarationSyntax { ParameterList: not null } record)
@@ -1033,6 +1061,16 @@ internal static class CodeGenerator
                 // source being generated). Skip interfaces/classes from external assemblies so we don't
                 // emit invalid ReadOnly* inheritances.
                 var referencedEntityClassOrInterface = SyntaxHelper.FindEntityClassOrInterface(type, compilation);
+                if (referencedEntityClassOrInterface == null
+                    && typeInfo.Type is INamedTypeSymbol { TypeKind: TypeKind.Class } externalBase
+                    && generatedTypeNames.ContainsKey(externalBase.OriginalDefinition))
+                {
+                    // A base class from another assembly (a shared kernel's Entity<TId>), built from metadata.
+                    baseClassList.Add(SyntaxFactory.SimpleBaseType(
+                        ((TypeSyntax)new TypeReferenceRewriter(generatedTypeNames, sm).Visit(type.Type)).WithoutTrivia()));
+                    continue;
+                }
+
                 if (referencedEntityClassOrInterface == null)
                 {
                     // An external interface (IEquatable<Order>) stays, with readonly type arguments, when the readonly
@@ -1169,33 +1207,18 @@ internal static class CodeGenerator
         }
     }
 
-    private static bool IsEntityType(ITypeSymbol typeSymbol, IReadOnlyList<EntityInfo> allEntities)
-    {
-        if (typeSymbol == null || !typeSymbol.IsReferenceType)
-        {
-            return false;
-        }
-
-        if (allEntities.Any(x => SymbolEqualityComparer.Default.Equals(x.Type, typeSymbol)))
-        {
-            return true;
-        }
-
-        // If we can find its syntax, treat it as an entity we can generate
-        var syntax = SyntaxHelper.FindEntityClassOrInterface(typeSymbol);
-        if (syntax != null)
-        {
-            return true;
-        }
-        return false;
-    }
-
     /// <summary>
     /// The full name of the namespace a declaration is in, including enclosing namespace blocks
     /// (<c>namespace A { namespace B { ... } }</c> gives <c>A.B</c>), or null for the global namespace.
     /// </summary>
     private static string GetFullNamespaceName(SyntaxNode node)
     {
+        if (node == null)
+        {
+            // An entity from another assembly has no declaration; the generated namespace follows the others.
+            return null;
+        }
+
         var names = node.Ancestors().OfType<BaseNamespaceDeclarationSyntax>()
             .Select(namespaceDeclaration => namespaceDeclaration.Name.ToString())
             .Reverse()
@@ -1235,8 +1258,10 @@ internal static class CodeGenerator
             var symbol = model.GetSymbolInfo(node).Symbol;
             var copiedMember = symbol is IPropertySymbol { IsStatic: true } property
                     && typeNames.ContainsKey(property.ContainingType.OriginalDefinition)
+                    && !ExternalEntityEmitter.IsExternal(property.ContainingType)
                 || symbol is IFieldSymbol { IsStatic: true } staticField
                     && typeNames.ContainsKey(staticField.ContainingType.OriginalDefinition)
+                    && !ExternalEntityEmitter.IsExternal(staticField.ContainingType)
                 || symbol is INamedTypeSymbol { ContainingType: not null } nestedType
                     && typeNames.ContainsKey(nestedType.ContainingType.OriginalDefinition)
                 || symbol is IMethodSymbol { IsStatic: true } staticMethod
@@ -1439,6 +1464,15 @@ internal static class CodeGenerator
 
         public override SyntaxNode VisitMemberAccessExpression(MemberAccessExpressionSyntax node)
         {
+            // Static members of entities from other assemblies are not rebuilt from metadata: keep the original type.
+            if (model.GetSymbolInfo(node).Symbol is { IsStatic: true } staticMember
+                && staticMember.ContainingType != null
+                && ExternalEntityEmitter.IsExternal(staticMember.ContainingType)
+                && TryGetReadonlyName(staticMember.ContainingType, out _))
+            {
+                return node;
+            }
+
             if (TryGetReadonlyName(model.GetSymbolInfo(node.Expression).Symbol as ITypeSymbol, out var readonlyName))
             {
                 return node.WithExpression(RewriteTypeReceiver(node.Expression, readonlyName, typeNames, model));

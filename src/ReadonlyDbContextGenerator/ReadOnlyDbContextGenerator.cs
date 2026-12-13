@@ -145,6 +145,15 @@ public class ReadOnlyDbContextGenerator : IIncrementalGenerator
 
                 var entitySyntax = SyntaxHelper.FindEntityClassOrInterface(entityTypeSymbol);
 
+                // A class from another assembly (a domain project) has no source: its readonly counterpart is
+                // built from metadata. Anything else without source is skipped with RDCTX001.
+                if (entitySyntax == null && EntityClassifier.IsExternalClass(entityTypeSymbol))
+                {
+                    var external = ExtractEntityInfo(entityTypeSymbol);
+                    external.DbSetProperty = prop.Name;
+                    return external;
+                }
+
                 if (entitySyntax == null)
                 {
                     externalEntities.Add(new ExternalEntityInfo
@@ -230,7 +239,7 @@ public class ReadOnlyDbContextGenerator : IIncrementalGenerator
         foreach (var ownedEntityType in ownedEntityTypes)
         {
             var ownedEntitySyntax = SyntaxHelper.FindEntityClassOrInterface(ownedEntityType);
-            if (ownedEntitySyntax == null)
+            if (ownedEntitySyntax == null && !EntityClassifier.IsExternalClass(ownedEntityType))
             {
                 continue;
             }

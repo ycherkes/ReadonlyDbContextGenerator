@@ -596,7 +596,7 @@ using System.Collections.Generic;
 
 namespace MyApp.Entities.Generated
 {
-    public class ReadOnlyUser
+    public partial class ReadOnlyUser
     {
         public int Id { get; init; }
 
@@ -616,7 +616,7 @@ using System.Collections.Generic;
 
 namespace MyApp.Entities.Generated
 {
-    public class ReadOnlyOrder
+    public partial class ReadOnlyOrder
     {
         public int Id { get; init; }
 
@@ -779,7 +779,7 @@ namespace MyApp.Entities.Generated
                                   
                                   namespace MyApp.Entities.Generated
                                   {
-                                      public class ReadOnlyTranslation
+                                      public partial class ReadOnlyTranslation
                                       {
                                           public string LanguageCode { get; init; }
                                   
@@ -795,7 +795,7 @@ namespace MyApp.Entities.Generated
                                        
                                        namespace MyApp.Entities.Generated
                                        {
-                                           public class ReadOnlyParameterSetting
+                                           public partial class ReadOnlyParameterSetting
                                            {
                                                public IReadOnlyCollection<ReadOnlyTranslation> NameTranslations { get; init; }
                                            }
@@ -813,7 +813,7 @@ namespace MyApp.Entities.Generated
                              
                              namespace MyApp.Entities.Generated
                              {
-                                 public class ReadOnlyParameterSettingConfiguration : IEntityTypeConfiguration<ReadOnlyParameterSetting>
+                                 public partial class ReadOnlyParameterSettingConfiguration : IEntityTypeConfiguration<ReadOnlyParameterSetting>
                                  {
                                      public void Configure(EntityTypeBuilder<ReadOnlyParameterSetting> builder)
                                      {
@@ -958,7 +958,7 @@ using System.Collections.Generic;
 
 namespace MyApp.Entities.Generated
 {
-    public class ReadOnlyDepartment
+    public partial class ReadOnlyDepartment
     {
         public int Id { get; init; }
 
@@ -1105,7 +1105,7 @@ using System.Collections.Generic;
 
 namespace MyApp.Entities.Generated
 {
-    public class ReadOnlyTranslation
+    public partial class ReadOnlyTranslation
     {
         public string LanguageCode { get; init; }
 
@@ -1123,7 +1123,7 @@ using System.Collections.Generic;
 
 namespace MyApp.Entities.Generated
 {
-    public class ReadOnlySettingKey
+    public partial class ReadOnlySettingKey
     {
         public IReadOnlyCollection<ReadOnlyTranslation>? Link { get; init; }
     }
@@ -1268,7 +1268,7 @@ using System.Collections.Generic;
 
 namespace MyApp.Entities.Generated
 {
-    public class ReadOnlyOrder
+    public partial class ReadOnlyOrder
     {
         public int Id { get; init; }
     }
@@ -1284,7 +1284,7 @@ using System.Collections.Generic;
 
 namespace MyApp.Entities.Generated
 {
-    public class ReadOnlyShippingAddress
+    public partial class ReadOnlyShippingAddress
     {
         public string Street { get; init; }
     }
@@ -1430,7 +1430,7 @@ using System.Collections.Generic;
 
 namespace MyApp.Entities.Generated
 {
-    public record ReadOnlyReservation
+    public partial record ReadOnlyReservation
     {
         public int Id { get; init; }
 

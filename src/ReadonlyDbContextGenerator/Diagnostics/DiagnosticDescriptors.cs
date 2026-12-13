@@ -28,6 +28,30 @@ internal static class DiagnosticDescriptors
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor ExternalEntityFromReferenceAssembly = new(
+        id: "RDCTX008",
+        title: "Entities come from a reference assembly",
+        messageFormat: "Entities of '{0}' are read from its reference assembly, which omits private setters, backing fields and private fields, so their readonly counterparts lose stored members. Compile against implementation assemblies with <CompileUsingReferenceAssemblies>false</CompileUsingReferenceAssemblies> (the ReadonlyDbContextGenerator package sets it unless the project sets it) or reference the implementation assembly.",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor ExternalEntityTypeConfiguration = new(
+        id: "RDCTX010",
+        title: "Entity type configuration of an entity from another assembly is not applied",
+        messageFormat: "'{0}' is configured with [EntityTypeConfiguration(typeof({1}))]. '{1}' configures '{0}', not '{2}', and has no readonly counterpart, so the readonly model does not apply it. Configure '{2}' in the readonly context or an IEntityTypeConfiguration<{2}> in this project.",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor ExternalMemberWithoutSource = new(
+        id: "RDCTX004",
+        title: "Member of an entity from another assembly has no source",
+        messageFormat: "'{0}' is declared in another assembly, so its body is not available to build '{1}'. {2}",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public static readonly DiagnosticDescriptor SkippedExternalDbSet = new(
         id: "RDCTX001",
         title: "Readonly DbContext skipping external DbSet",
