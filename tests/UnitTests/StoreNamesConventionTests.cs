@@ -158,6 +158,18 @@ namespace UnitTests
         public StoreClient? Client { get; set; }
     }
 
+    /// <summary>A unidirectional many-to-many: the implicit join's key to the course is an indexer property named after the type.</summary>
+    public sealed class StoreBadge
+    {
+        public int Id { get; set; }
+    }
+
+    public sealed class StoreCourse
+    {
+        public int Id { get; set; }
+        public List<StoreBadge> Badges { get; set; } = new();
+    }
+
     /// <summary>A dependent of the shared entity named "ReadOnlyStoreBook": its key keeps the shared entity's name.</summary>
     public sealed class StoreLoan
     {
@@ -281,6 +293,7 @@ namespace UnitTests
             modelBuilder.Entity<StoreShift>().HasOne<StoreClerk>().WithMany();
             modelBuilder.Entity<StoreShift>().HasOne<ReadOnlyStoreClerk>().WithMany();
             modelBuilder.Entity<StoreLoan>().HasOne("ReadOnlyStoreBook", null).WithMany();
+            modelBuilder.Entity<StoreCourse>().HasMany(c => c.Badges).WithMany();
             modelBuilder.Entity<StoreIssue>().UseTptMappingStrategy();
             modelBuilder.Entity<StoreBugIssue>();
             modelBuilder.Entity<StoreFeatureIssue>();
@@ -335,6 +348,7 @@ namespace UnitTests
             Assert.Contains("StoreShift.StoreClerkId", expected);
             Assert.Contains("StoreShift.ReadOnlyStoreClerkId", expected);
             Assert.Contains("StoreLoan.ReadOnlyStoreBookId", expected);
+            Assert.Contains("StoreBadgeStoreCourse.StoreCourseId", expected);
             Assert.Contains("StoreBugIssue.ClientId", expected);
             Assert.Contains("StoreFeatureIssue.ClientId", expected);
             Assert.Contains("ReadOnlyStorePage.Id", expected);
