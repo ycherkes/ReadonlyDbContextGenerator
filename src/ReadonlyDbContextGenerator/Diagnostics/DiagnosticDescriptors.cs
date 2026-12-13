@@ -84,6 +84,14 @@ internal static class DiagnosticDescriptors
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor UnknownGenerationMode = new(
+        id: "RDCTX011",
+        title: "Unknown ReadonlyDbContextGenerator_Mode",
+        messageFormat: "ReadonlyDbContextGenerator_Mode is '{0}', which is not Auto, Attribute or All; Auto is used (only contexts marked with [GenerateReadOnly], or every context when none is marked)",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public static readonly DiagnosticDescriptor SkippedExternalDbSet = new(
         id: "RDCTX001",
         title: "Readonly DbContext skipping external DbSet",

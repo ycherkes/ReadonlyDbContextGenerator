@@ -5,4 +5,9 @@
   <PropertyGroup>
     <CompileUsingReferenceAssemblies Condition="'$(CompileUsingReferenceAssemblies)' == ''">false</CompileUsingReferenceAssemblies>
   </PropertyGroup>
+
+  <!-- Which contexts get readonly counterparts: Auto (default), Attribute or All. See README, "Choosing contexts". -->
+  <ItemGroup>
+    <CompilerVisibleProperty Include="ReadonlyDbContextGenerator_Mode" />
+  </ItemGroup>
 </Project>

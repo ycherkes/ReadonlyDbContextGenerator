@@ -19,44 +19,22 @@ internal static class CodeGenerator
 
     internal static void GenerateReadOnlyCode(SourceProductionContext context, AggregatedInfo info)
     {
+        // Configurations of contexts that are left out (see GenerationMode) are not generated: their entities may
+        // have no readonly counterparts.
+        if (info.ExcludesContexts)
+        {
+            info = WithConfigurationsOfGeneratedContexts(info);
+        }
+
+        var (discovered, contextAndConfigurationSyntax, manifests, classifier, entityTypes) = DiscoverEntityTypes(info, context.ReportDiagnostic);
+        info = discovered;
+        var commonNamespace = GetCommonRootNamespace(info);
+
         // Entities, contexts and configurations all end up in the same generated namespace, so they get
         // their names from one map: types with the same short name in different namespaces get distinct
         // names (ReadOnlyX_Ns_Sub) instead of colliding. Registering configuration classes also makes
         // references to them (such as `new FooConfig()` inside OnModelCreating) point at the generated
         // readonly configuration classes instead of the originals.
-        var contextAndConfigurationSyntax = info.DbContexts
-            .SelectMany(dbContext => dbContext.TypeSymbol.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax()))
-            .Concat(info.Configurations.Select(config => (SyntaxNode)config.SyntaxNode))
-            .ToList();
-        var manifests = ModelManifestSet.Create(info.Manifests, info.Compilation,
-            info.DbContexts.Select(dbContext => dbContext.TypeSymbol).ToList(), context.ReportDiagnostic);
-        var classifier = EntityClassifier.Create(info.Entities, contextAndConfigurationSyntax, info.Compilation, manifests);
-
-        // Entity types that only the Fluent API names (derived TPH types in HasValue<T>, HasOne<T>().WithMany()
-        // targets, ...) are entities too, even without a DbSet or a navigation pointing at them.
-        // A model manifest lists every entity type and complex type of the model.
-        var manifestEntityTypes = manifests.MappedTypeNames
-            .Select(name => info.Compilation.GetTypeByMetadataName(name))
-            .Where(type => type is { TypeKind: TypeKind.Class } && (SyntaxHelper.FindEntityClassOrInterface(type) != null || EntityClassifier.IsExternalClass(type)) && !classifier.IsConverted(type));
-        var configuredEntities = classifier.FindConfiguredEntityTypes(contextAndConfigurationSyntax, info.Compilation)
-            .Concat(manifestEntityTypes)
-            .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
-            .Where(type => !info.Entities.Any(entity => SymbolEqualityComparer.Default.Equals(entity.Type.OriginalDefinition, type)))
-            .Select(type => new EntityInfo
-            {
-                Type = type,
-                NavigationProperties = type.GetMembers().OfType<IPropertySymbol>().Where(SymbolHelper.IsNavigationProperty).ToList(),
-                SyntaxNode = SyntaxHelper.FindEntityClassOrInterface(type)
-            })
-            .ToList();
-        if (configuredEntities.Count > 0)
-        {
-            info = new AggregatedInfo(info.DbContexts, info.Configurations, info.Entities.AddRange(configuredEntities), info.Compilation);
-            classifier = EntityClassifier.Create(info.Entities, contextAndConfigurationSyntax, info.Compilation, manifests);
-        }
-
-        var commonNamespace = GetCommonRootNamespace(info);
-        var entityTypes = GetEntityTypes(info.Entities, classifier).ToList();
         var generatedTypeNames = CreateGeneratedTypeNames(entityTypes
             .Concat(info.DbContexts.Select(dbContext => (ITypeSymbol)dbContext.TypeSymbol))
             .Concat(info.Configurations.Where(config => config.ConfigType != null).Select(config => (ITypeSymbol)config.ConfigType)));
@@ -214,6 +192,73 @@ internal static class CodeGenerator
     {
         public string PropertyName { get; } = propertyName;
         public string ElementTypeName { get; } = elementTypeName;
+    }
+
+    /// <summary>
+    /// The entity types of the readonly model: entities of the contexts (DbSets, owned types), types that the Fluent API
+    /// or a model manifest names, and the types their navigations reach.
+    /// </summary>
+    private static (AggregatedInfo Info, List<SyntaxNode> ContextAndConfigurationSyntax, ModelManifestSet Manifests, EntityClassifier Classifier, List<ITypeSymbol> EntityTypes)
+        DiscoverEntityTypes(AggregatedInfo info, Action<Diagnostic> reportDiagnostic)
+    {
+        var contextAndConfigurationSyntax = info.DbContexts
+            .SelectMany(dbContext => dbContext.TypeSymbol.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax()))
+            .Concat(info.Configurations.Select(config => (SyntaxNode)config.SyntaxNode))
+            .ToList();
+        var manifests = ModelManifestSet.Create(info.Manifests, info.Compilation,
+            info.DbContexts.Select(dbContext => dbContext.TypeSymbol).ToList(), reportDiagnostic);
+        var classifier = EntityClassifier.Create(info.Entities, contextAndConfigurationSyntax, info.Compilation, manifests);
+
+        // Entity types that only the Fluent API names (derived TPH types in HasValue<T>, HasOne<T>().WithMany()
+        // targets, ...) are entities too, even without a DbSet or a navigation pointing at them.
+        // A model manifest lists every entity type and complex type of the model.
+        var manifestEntityTypes = manifests.MappedTypeNames
+            .Select(name => info.Compilation.GetTypeByMetadataName(name))
+            .Where(type => type is { TypeKind: TypeKind.Class } && (SyntaxHelper.FindEntityClassOrInterface(type) != null || EntityClassifier.IsExternalClass(type)) && !classifier.IsConverted(type));
+        var configuredEntities = classifier.FindConfiguredEntityTypes(contextAndConfigurationSyntax, info.Compilation)
+            .Concat(manifestEntityTypes)
+            .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
+            .Where(type => !info.Entities.Any(entity => SymbolEqualityComparer.Default.Equals(entity.Type.OriginalDefinition, type)))
+            .Select(type => new EntityInfo
+            {
+                Type = type,
+                NavigationProperties = type.GetMembers().OfType<IPropertySymbol>().Where(SymbolHelper.IsNavigationProperty).ToList(),
+                SyntaxNode = SyntaxHelper.FindEntityClassOrInterface(type)
+            })
+            .ToList();
+        if (configuredEntities.Count > 0)
+        {
+            info = new AggregatedInfo(info.DbContexts, info.Configurations, info.Entities.AddRange(configuredEntities), info.Compilation);
+            classifier = EntityClassifier.Create(info.Entities, contextAndConfigurationSyntax, info.Compilation, manifests);
+        }
+
+        return (info, contextAndConfigurationSyntax, manifests, classifier, GetEntityTypes(info.Entities, classifier).ToList());
+    }
+
+    /// <summary>
+    /// The configurations of entities of the generated contexts. A kept configuration can name more entity types
+    /// (HasOne&lt;T&gt;()), whose configurations are then kept too. A configuration is never dropped once kept, so this
+    /// ends even when a configuration changes which types are entities (a HasConversion of an entity-typed property).
+    /// </summary>
+    private static AggregatedInfo WithConfigurationsOfGeneratedContexts(AggregatedInfo info)
+    {
+        var kept = new List<EntityConfigInfo>();
+        while (true)
+        {
+            var candidate = new AggregatedInfo(info.DbContexts, kept.ToImmutableArray(), info.Entities, info.Compilation, info.Manifests);
+            var entityTypes = new HashSet<ITypeSymbol>(
+                DiscoverEntityTypes(candidate, static _ => { }).EntityTypes.Select(type => type.OriginalDefinition),
+                SymbolEqualityComparer.Default);
+            var added = info.Configurations
+                .Where(config => !kept.Contains(config) && config.EntityType != null && entityTypes.Contains(config.EntityType.OriginalDefinition))
+                .ToList();
+            if (added.Count == 0)
+            {
+                return candidate;
+            }
+
+            kept.AddRange(added);
+        }
     }
 
     private static IEnumerable<ITypeSymbol> GetEntityTypes(IReadOnlyList<EntityInfo> entities, EntityClassifier classifier)
@@ -1665,7 +1710,7 @@ internal static class CodeGenerator
 
         var typeReferenceRewriter = new TypeReferenceRewriter(types, sm);
 
-        var newDbContextSyntax = (ClassDeclarationSyntax)typeReferenceRewriter.Visit(dbContextSyntax);
+        var newDbContextSyntax = WithoutGenerateReadOnlyAttribute(dbContextSyntax, (ClassDeclarationSyntax)typeReferenceRewriter.Visit(dbContextSyntax), sm);
 
         var withoutSaveMethods = GetCopiedContextMembers(dbContext, newDbContextSyntax, registerConvention);
 
@@ -1706,6 +1751,37 @@ internal static class CodeGenerator
     }
 
     /// <summary>
+    /// The readonly context is not a context to generate a counterpart of: [GenerateReadOnly] of the original is not
+    /// copied. The attributes are found in the original declaration, which the semantic model knows.
+    /// </summary>
+    private static ClassDeclarationSyntax WithoutGenerateReadOnlyAttribute(ClassDeclarationSyntax original, ClassDeclarationSyntax rewritten, SemanticModel semanticModel)
+    {
+        var names = new HashSet<string>(
+            original.AttributeLists.SelectMany(list => list.Attributes)
+                .Where(attribute => semanticModel.GetSymbolInfo(attribute).Symbol?.ContainingType?.ToDisplayString() == GenerationModeOptions.AttributeMetadataName)
+                .Select(attribute => attribute.Name.ToString()),
+            StringComparer.Ordinal);
+        if (names.Count == 0)
+        {
+            return rewritten;
+        }
+
+        var lists = new List<AttributeListSyntax>();
+        foreach (var list in rewritten.AttributeLists)
+        {
+            var kept = list.Attributes.Where(attribute => !names.Contains(attribute.Name.ToString())).ToList();
+            if (kept.Count > 0)
+            {
+                lists.Add(list.WithAttributes(SyntaxFactory.SeparatedList(kept)));
+            }
+        }
+
+        // The leading trivia (comments, #nullable) of the class belongs to its first attribute list.
+        var trivia = rewritten.GetLeadingTrivia();
+        return rewritten.WithAttributeLists(SyntaxFactory.List(lists)).WithLeadingTrivia(trivia);
+    }
+
+    /// <summary>
     /// Generates a partial declaration of the readonly context from another partial declaration
     /// of the original context (one that is not the discovered declaration with the base list).
     /// </summary>
@@ -1715,7 +1791,7 @@ internal static class CodeGenerator
     {
         var semanticModel = compilation.GetSemanticModel(declaration.SyntaxTree);
         var rewriter = new TypeReferenceRewriter(types, semanticModel);
-        var rewritten = (ClassDeclarationSyntax)rewriter.Visit(declaration);
+        var rewritten = WithoutGenerateReadOnlyAttribute(declaration, (ClassDeclarationSyntax)rewriter.Visit(declaration), semanticModel);
 
         var part = AddPartialKeyword(rewritten)
             .WithIdentifier(SyntaxFactory.Identifier(GetReadonlyTypeName(dbContext.TypeSymbol, types)))

@@ -17,4 +17,10 @@ internal class AggregatedInfo(
 
     /// <summary>EF model manifests (<c>*.readonlymodel.json</c> additional files), not validated yet.</summary>
     public ImmutableArray<ModelManifest> Manifests { get; } = manifests.IsDefault ? ImmutableArray<ModelManifest>.Empty : manifests;
+
+    /// <summary>
+    /// Whether contexts of the compilation are left out (see <see cref="GenerationMode"/>). Configurations are then
+    /// generated only for entities of the generated contexts.
+    /// </summary>
+    public bool ExcludesContexts { get; set; }
 }

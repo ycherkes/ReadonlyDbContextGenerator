@@ -61,7 +61,7 @@ Priority: **P0** gives a wrong EF model or broken build for common code. **P1** 
 | ID | P | Finding | Evidence | Planned in |
 |---|---|---|---|---|
 | R5 | P2 | Usings of nested namespace blocks keep their precedence by being placed in nested blocks of the generated namespace. When the generated namespace has fewer segments than there are nested blocks with usings (generated namespace `Generated`, entity in `namespace A { using X; namespace B { using Y; ... } }`), the outer levels share one block, and two imports there that contain the same type name make it ambiguous (CS0104). | *code* | Not yet planned: qualify copied type references semantically |
-| R3 | P1 | Generation is global and implicit. Every `DbContext` gets a twin, including test and migration contexts. The namespace is the common prefix of *all* contexts, entities and configurations, so adding an entity in another namespace renames every generated type. There is no way to configure the namespace, prefix or collection type. | *code* | Query model §8.3, §8.4 |
+| R3 | P1 | Generation is global. Since v0.7.0, contexts can be chosen with `[GenerateReadOnly]` and `ReadonlyDbContextGenerator_Mode`; without marked contexts every `DbContext` still gets a twin. The namespace is the common prefix of *all* contexts, entities and configurations, so adding an entity in another namespace renames every generated type. There is no way to configure the namespace, prefix or collection type. | *code* | Query model §8.3, §8.4 |
 
 ### 2.4 Entities in another assembly (supported since v0.4.0)
 
