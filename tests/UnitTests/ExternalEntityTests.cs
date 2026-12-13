@@ -474,11 +474,13 @@ public class ExternalEntityTests
                     private List<OrderLine>? _archived;
                     private readonly ICollection<OrderLine> _returns = new List<OrderLine>();
                     private ISet<OrderLine> _tags = new HashSet<OrderLine>();
+                    private readonly List<OrderLine>? _pending;
                     private Order() { }
                     public int Id { get; private set; }
                     public IReadOnlyCollection<OrderLine> Lines => _lines;
                     public IReadOnlyCollection<OrderLine>? Archived => _archived;
                     public IReadOnlyCollection<OrderLine> Returns => (IReadOnlyCollection<OrderLine>)_returns;
+                    public IReadOnlyCollection<OrderLine>? Pending => _pending;
                     public ICollection<OrderLine> History { get; private set; } = new List<OrderLine>();
                     public ICollection<OrderLine>? Drafts { get; private set; }
                 }
@@ -492,6 +494,7 @@ public class ExternalEntityTests
         Assert.True(order.Contains("private global::System.Collections.Generic.List<ReadOnlyOrderLine>? _archived;"), order);
         Assert.True(order.Contains("private readonly global::System.Collections.Generic.ICollection<ReadOnlyOrderLine> _returns = new global::System.Collections.Generic.List<ReadOnlyOrderLine>();"), order);
         Assert.True(order.Contains("private global::System.Collections.Generic.ISet<ReadOnlyOrderLine> _tags = new global::System.Collections.Generic.HashSet<ReadOnlyOrderLine>();"), order);
+        Assert.True(order.Contains("private readonly global::System.Collections.Generic.List<ReadOnlyOrderLine>? _pending;"), order);
         Assert.True(order.Contains("public global::System.Collections.Generic.IReadOnlyCollection<ReadOnlyOrderLine> History { get; private init; } = new global::System.Collections.Generic.List<ReadOnlyOrderLine>();"), order);
         Assert.True(order.Contains("public global::System.Collections.Generic.IReadOnlyCollection<ReadOnlyOrderLine>? Drafts { get; private init; }" + "\n"), order);
     }
