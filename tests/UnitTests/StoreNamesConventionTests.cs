@@ -113,6 +113,14 @@ namespace UnitTests
         public string StoreBookId { get; set; } = "";
     }
 
+    /// <summary>A method named like the shadow foreign key does not take its name: EF Core checks properties and fields only.</summary>
+    public sealed class StoreReview
+    {
+        public int Id { get; set; }
+        public int Score => StoreBookId();
+        public int StoreBookId() => 5;
+    }
+
     /// <summary>Two relationships to one principal without navigations on the dependent: two numbered shadow keys.</summary>
     public sealed class StoreLetter
     {
@@ -190,6 +198,7 @@ namespace UnitTests
                 author.HasMany(a => a.Received).WithOne();
             });
             modelBuilder.Entity<StoreGift>().HasOne<StoreBook>().WithMany();
+            modelBuilder.Entity<StoreReview>().HasOne<StoreBook>().WithMany();
             modelBuilder.Entity<StoreParcel>(parcel =>
             {
                 parcel.Property(p => p.Id).HasColumnName("ReadOnlyStoreParcelId");
@@ -237,6 +246,7 @@ namespace UnitTests
             Assert.Contains("StoreInvoice.AccountReadOnlyStoreAccountId", expected);
             Assert.Contains("StoreRefund.AccountReadOnlyStoreAccountId1", expected);
             Assert.Contains("StoreGift.StoreBookId1", expected);
+            Assert.Contains("StoreReview.StoreBookId", expected);
             Assert.Contains("ReadOnlyStorePage.Id", expected);
             Assert.Contains("StorePage.Id", expected);
             Assert.Equal(2, expected.Count(column => column.StartsWith("StoreDocument.", StringComparison.Ordinal) && column.EndsWith("Code", StringComparison.Ordinal)));

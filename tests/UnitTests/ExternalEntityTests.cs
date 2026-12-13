@@ -225,6 +225,41 @@ public class ExternalEntityTests
     }
 
     [Fact]
+    public void BackingFieldsFoundByConventionAreFoundInBaseTypes()
+    {
+        var domain = """
+            using System.Collections.Generic;
+
+            namespace Shop.Domain
+            {
+                public class OrderLine
+                {
+                    private OrderLine() { }
+                    public int Id { get; private set; }
+                }
+
+                public abstract class Document
+                {
+                    protected List<OrderLine> _lines = new();
+                    public int Id { get; private set; }
+                }
+
+                public class Order : Document
+                {
+                    private Order() { }
+                    public IReadOnlyCollection<OrderLine> Lines => _lines;
+                }
+            }
+            """;
+
+        var (result, _) = Generate(Context("b.Entity<Order>().HasMany(o => o.Lines);"), domainSource: domain);
+
+        var order = result.GeneratedSource("ReadOnlyOrder.g.cs");
+        Assert.True(order.Contains("public global::System.Collections.Generic.IReadOnlyCollection<ReadOnlyOrderLine> Lines => _lines;"), order);
+        Assert.DoesNotContain(result.Diagnostics, d => d.Id == "RDCTX004");
+    }
+
+    [Fact]
     public void BackingFieldsConfiguredExplicitlyAreFoundInGenericBaseTypes()
     {
         var domain = """

@@ -160,7 +160,9 @@ internal sealed class ExternalEntityEmitter
         var backingField = (_manifests.FieldOf(type, property.Name) ?? ConfiguredField(type, property)) is { } knownField
             ? fields.FirstOrDefault(f => f.Name == knownField) ?? FindInheritedField(type, knownField)
             : null;
-        backingField ??= BackingFieldCandidates(property.Name).Select(candidate => fields.FirstOrDefault(f => f.Name == candidate)).FirstOrDefault(f => f != null);
+        backingField ??= BackingFieldCandidates(property.Name)
+            .Select(candidate => fields.FirstOrDefault(f => f.Name == candidate) ?? FindInheritedField(type, candidate))
+            .FirstOrDefault(f => f != null);
         if (backingField != null)
         {
             if (isCollectionNavigation)
