@@ -92,7 +92,7 @@ internal sealed class ExternalEntityEmitter
         {
             // Field initializers are IL only. A collection field gets an empty collection, as the original most likely does,
             // so an unloaded navigation is empty rather than null; a field declared nullable stays null.
-            var initializer = (field.IsReadOnly || !IsAnnotated(field.Type)) && CollectionInitializer(field.Type) is { } collection ? " = " + collection : string.Empty;
+            var initializer = !IsAnnotated(field.Type) && CollectionInitializer(field.Type) is { } collection ? " = " + collection : string.Empty;
             members.Append(Oblivious(field.Type,
                 Attributes(field.GetAttributes(), "    ")
                 + $"    {Accessibility(field.DeclaredAccessibility)} {(field.IsReadOnly ? "readonly " : "")}{Render(field.Type)} {Escape(field.Name)}{initializer};" + Environment.NewLine));
