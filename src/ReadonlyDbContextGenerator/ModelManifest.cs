@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using ReadonlyDbContextGenerator.Helpers;
 using Microsoft.CodeAnalysis.Text;
 using ReadonlyDbContextGenerator.Diagnostics;
 using System;
@@ -90,9 +91,15 @@ internal sealed class ModelManifest
                     return Invalid(path, $"a member of '{clrType}' has no 'name'");
                 }
 
+                var kindName = String(member, "kind");
+                if (!TryParseKind(kindName, out var kind))
+                {
+                    return Invalid(path, $"member '{clrType}.{name}' has an unknown kind '{kindName}'");
+                }
+
                 members.Add(new ManifestMember(
                     name,
-                    String(member, "kind") ?? "property",
+                    kind,
                     String(member, "declaringType") ?? clrType,
                     String(member, "field"),
                     String(member, "clrType"),
@@ -107,6 +114,21 @@ internal sealed class ModelManifest
     }
 
     private static ModelManifest Invalid(string path, string error) => new(path, error, null, []);
+
+    /// <summary>A member kind as ReadonlyDbContextGenerator.Design writes it; a member without one is a property.</summary>
+    private static bool TryParseKind(string name, out ManifestMemberKind kind)
+    {
+        (var known, kind) = name switch
+        {
+            null or "property" => (true, ManifestMemberKind.Property),
+            "indexer" => (true, ManifestMemberKind.Indexer),
+            "complex" => (true, ManifestMemberKind.Complex),
+            "navigation" => (true, ManifestMemberKind.Navigation),
+            "skipNavigation" => (true, ManifestMemberKind.SkipNavigation),
+            _ => (false, default),
+        };
+        return known;
+    }
 
     private static IEnumerable<object> Array(Dictionary<string, object> obj, string name) =>
         obj.TryGetValue(name, out var value) && value is List<object> list ? list : [];
@@ -336,13 +358,23 @@ internal sealed class ManifestEntityType(string clrType, IReadOnlyList<ManifestM
     public bool IsComplex { get; } = isComplex;
 }
 
-/// <param name="kind">property, indexer (an indexer property such as <c>IndexerProperty("Extra")</c>), complex, navigation or skipNavigation.</param>
+internal enum ManifestMemberKind
+{
+    Property,
+
+    /// <summary>An indexer property such as <c>IndexerProperty("Extra")</c>.</summary>
+    Indexer,
+    Complex,
+    Navigation,
+    SkipNavigation,
+}
+
 /// <param name="declaringType">The CLR type that declares the member (a base class for inherited members).</param>
 /// <param name="fieldOnly">The member is a field without a property (<c>Property("_note")</c>).</param>
-internal sealed class ManifestMember(string name, string kind, string declaringType, string field, string clrType, bool converted, bool fieldOnly)
+internal sealed class ManifestMember(string name, ManifestMemberKind kind, string declaringType, string field, string clrType, bool converted, bool fieldOnly)
 {
     public string Name { get; } = name;
-    public string Kind { get; } = kind;
+    public ManifestMemberKind Kind { get; } = kind;
     public string DeclaringType { get; } = declaringType;
     public string Field { get; } = field;
     public string ClrType { get; } = clrType;
@@ -369,13 +401,13 @@ internal sealed class ModelManifestSet
     /// <summary>The manifests that passed validation.</summary>
     public IReadOnlyList<ModelManifest> Manifests { get; }
 
-    public static ModelManifestSet Create(IEnumerable<ModelManifest> manifests, Compilation compilation, IReadOnlyCollection<INamedTypeSymbol> contexts,
+    public static ModelManifestSet Create(IEnumerable<ModelManifest> manifests, GenerationAnalysis analysis, IReadOnlyCollection<INamedTypeSymbol> contexts,
         Action<Diagnostic> reportDiagnostic)
     {
         var valid = new List<ModelManifest>();
         var members = new Dictionary<(string, string), ManifestMember>();
         var conflicts = new HashSet<(string, string)>();
-        var contextNames = new HashSet<string>(contexts.Select(ExternalEntityEmitter.GetFullMetadataName), StringComparer.Ordinal);
+        var contextNames = new HashSet<string>(contexts.Select(SymbolHelper.GetFullMetadataName), StringComparer.Ordinal);
 
         foreach (var manifest in manifests.OrderBy(manifest => manifest.Path, StringComparer.Ordinal))
         {
@@ -386,7 +418,7 @@ internal sealed class ModelManifestSet
                 continue;
             }
 
-            var problem = FindStaleEntry(manifest, compilation, contextNames);
+            var problem = FindStaleEntry(manifest, analysis.AllMembersCompilation, contextNames);
             if (problem != null)
             {
                 reportDiagnostic(Diagnostic.Create(DiagnosticDescriptors.StaleModelManifest, location, System.IO.Path.GetFileName(manifest.Path), problem));
@@ -436,7 +468,7 @@ internal sealed class ModelManifestSet
 
     /// <summary>The field EF Core uses for a member of a type, or null when the manifest does not name one.</summary>
     public string FieldOf(ITypeSymbol declaringType, string memberName) =>
-        _members.TryGetValue((ExternalEntityEmitter.GetFullMetadataName(declaringType.OriginalDefinition), memberName), out var member) ? member.Field : null;
+        _members.TryGetValue((SymbolHelper.GetFullMetadataName(declaringType.OriginalDefinition), memberName), out var member) ? member.Field : null;
 
     private static IEnumerable<INamedTypeSymbol> SelfAndBaseTypes(INamedTypeSymbol type)
     {
@@ -446,14 +478,14 @@ internal sealed class ModelManifestSet
         }
     }
 
-    private static string FindStaleEntry(ModelManifest manifest, Compilation compilation, HashSet<string> contextNames)
+    /// <param name="allMembers">The compilation with private members of referenced assemblies (fields of external entities).</param>
+    private static string FindStaleEntry(ModelManifest manifest, Compilation allMembers, HashSet<string> contextNames)
     {
         if (!contextNames.Contains(manifest.Context))
         {
             return $"its context '{manifest.Context}' is not a DbContext of this project";
         }
 
-        var allMembers = compilation.WithOptions(compilation.Options.WithMetadataImportOptions(MetadataImportOptions.All));
         foreach (var entityType in manifest.EntityTypes)
         {
             if (allMembers.GetTypeByMetadataName(entityType.ClrType) == null)
@@ -469,7 +501,7 @@ internal sealed class ModelManifestSet
                     return $"type '{member.DeclaringType}' of member '{member.Name}' does not exist";
                 }
 
-                if (member.Kind == "indexer")
+                if (member.Kind == ManifestMemberKind.Indexer)
                 {
                     if (!SelfAndBaseTypes(declaringType).Any(type => type.GetMembers().Any(symbol => symbol is IPropertySymbol { IsIndexer: true })))
                     {

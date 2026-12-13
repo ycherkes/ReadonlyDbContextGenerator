@@ -9,6 +9,8 @@ Choosing which contexts get readonly counterparts.
 - **MSBuild property `ReadonlyDbContextGenerator_Mode`**: `Auto` (default, as above), `Attribute` (only marked contexts, none when none is marked) or `All` (every context, the attribute is ignored). The package makes it visible to the generator. An unknown value is reported with the new warning `RDCTX011`, and `Auto` is used.
 - **Configurations follow the contexts.** When contexts are left out, `IEntityTypeConfiguration<T>` classes are generated only for entities of the generated contexts (also entities that a generated configuration names), so a configuration of a left-out context no longer needs a readonly entity that is not generated. Model manifests of left-out contexts are not checked either (no `RDCTX006`); a manifest of a context the project does not have still is.
 - The attribute is internal and conditional (`READONLYDBCONTEXTGENERATOR_USAGES`), so its usages are not compiled into the assembly and copies in several projects do not clash; a project that sees another one's internals gets warning CS0436 at most.
+- A model manifest member of an unknown `kind` makes the manifest unreadable (`RDCTX007`) instead of being read as a property.
+- Faster generation with left-out contexts: the operations of contexts and configurations are read once per run, and manifests are checked once, not on every pass of the configuration selection (a chain of 60 configurations: about 1.3 s → 0.18 s).
 
 ## v0.6.0
 Optional EF model manifest (DDD stage 4.3 of DDD_READINESS_PLAN.md).

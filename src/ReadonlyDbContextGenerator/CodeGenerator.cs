@@ -19,15 +19,20 @@ internal static class CodeGenerator
 
     internal static void GenerateReadOnlyCode(SourceProductionContext context, AggregatedInfo info)
     {
+        var analysis = new GenerationAnalysis(info.Compilation);
+        var manifests = ModelManifestSet.Create(info.Manifests, analysis,
+            info.DbContexts.Select(dbContext => dbContext.TypeSymbol).ToList(), context.ReportDiagnostic);
+
         // Configurations of contexts that are left out (see GenerationMode) are not generated: their entities may
         // have no readonly counterparts.
         if (info.ExcludesContexts)
         {
-            info = WithConfigurationsOfGeneratedContexts(info);
+            info = WithConfigurationsOfGeneratedContexts(info, analysis, manifests);
         }
 
-        var (discovered, contextAndConfigurationSyntax, manifests, classifier, entityTypes) = DiscoverEntityTypes(info, context.ReportDiagnostic);
-        info = discovered;
+        var discovery = DiscoverEntityTypes(info, analysis, manifests);
+        info = discovery.Info;
+        var (contextAndConfigurationSyntax, classifier, entityTypes) = (discovery.ContextAndConfigurationSyntax, discovery.Classifier, discovery.EntityTypes);
         var commonNamespace = GetCommonRootNamespace(info);
 
         // Entities, contexts and configurations all end up in the same generated namespace, so they get
@@ -81,7 +86,7 @@ internal static class CodeGenerator
         GenerateReadOnlyEntities(output, info, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier);
 
         // Entities from other assemblies have no source: their readonly counterparts are built from metadata.
-        var externalEmitter = new ExternalEntityEmitter(info.Compilation, generatedTypeNames, classifier, commonNamespace, contextAndConfigurationSyntax, manifests);
+        var externalEmitter = new ExternalEntityEmitter(analysis, generatedTypeNames, classifier, commonNamespace, contextAndConfigurationSyntax, manifests);
         foreach (var externalType in entityTypes.OfType<INamedTypeSymbol>().Where(ExternalEntityEmitter.IsExternal))
         {
             output.TryAdd(EntityItem(externalType), Location.None, () =>
@@ -198,16 +203,13 @@ internal static class CodeGenerator
     /// The entity types of the readonly model: entities of the contexts (DbSets, owned types), types that the Fluent API
     /// or a model manifest names, and the types their navigations reach.
     /// </summary>
-    private static (AggregatedInfo Info, List<SyntaxNode> ContextAndConfigurationSyntax, ModelManifestSet Manifests, EntityClassifier Classifier, List<ITypeSymbol> EntityTypes)
-        DiscoverEntityTypes(AggregatedInfo info, Action<Diagnostic> reportDiagnostic)
+    private static EntityDiscovery DiscoverEntityTypes(AggregatedInfo info, GenerationAnalysis analysis, ModelManifestSet manifests)
     {
         var contextAndConfigurationSyntax = info.DbContexts
             .SelectMany(dbContext => dbContext.TypeSymbol.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax()))
             .Concat(info.Configurations.Select(config => (SyntaxNode)config.SyntaxNode))
             .ToList();
-        var manifests = ModelManifestSet.Create(info.Manifests, info.Compilation,
-            info.DbContexts.Select(dbContext => dbContext.TypeSymbol).ToList(), reportDiagnostic);
-        var classifier = EntityClassifier.Create(info.Entities, contextAndConfigurationSyntax, info.Compilation, manifests);
+        var classifier = EntityClassifier.Create(info.Entities, contextAndConfigurationSyntax, analysis, manifests);
 
         // Entity types that only the Fluent API names (derived TPH types in HasValue<T>, HasOne<T>().WithMany()
         // targets, ...) are entities too, even without a DbSet or a navigation pointing at them.
@@ -215,7 +217,7 @@ internal static class CodeGenerator
         var manifestEntityTypes = manifests.MappedTypeNames
             .Select(name => info.Compilation.GetTypeByMetadataName(name))
             .Where(type => type is { TypeKind: TypeKind.Class } && (SyntaxHelper.FindEntityClassOrInterface(type) != null || EntityClassifier.IsExternalClass(type)) && !classifier.IsConverted(type));
-        var configuredEntities = classifier.FindConfiguredEntityTypes(contextAndConfigurationSyntax, info.Compilation)
+        var configuredEntities = classifier.FindConfiguredEntityTypes(contextAndConfigurationSyntax, analysis)
             .Concat(manifestEntityTypes)
             .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
             .Where(type => !info.Entities.Any(entity => SymbolEqualityComparer.Default.Equals(entity.Type.OriginalDefinition, type)))
@@ -228,11 +230,20 @@ internal static class CodeGenerator
             .ToList();
         if (configuredEntities.Count > 0)
         {
-            info = new AggregatedInfo(info.DbContexts, info.Configurations, info.Entities.AddRange(configuredEntities), info.Compilation);
-            classifier = EntityClassifier.Create(info.Entities, contextAndConfigurationSyntax, info.Compilation, manifests);
+            info = info.WithEntities(info.Entities.AddRange(configuredEntities));
+            classifier = classifier.WithEntities(info.Entities);
         }
 
-        return (info, contextAndConfigurationSyntax, manifests, classifier, GetEntityTypes(info.Entities, classifier).ToList());
+        return new EntityDiscovery(info, contextAndConfigurationSyntax, classifier, GetEntityTypes(info.Entities, classifier).ToList());
+    }
+
+    private sealed class EntityDiscovery(AggregatedInfo info, List<SyntaxNode> contextAndConfigurationSyntax, EntityClassifier classifier, List<ITypeSymbol> entityTypes)
+    {
+        /// <summary>The input with the entity types that only the Fluent API or a model manifest names.</summary>
+        public AggregatedInfo Info { get; } = info;
+        public List<SyntaxNode> ContextAndConfigurationSyntax { get; } = contextAndConfigurationSyntax;
+        public EntityClassifier Classifier { get; } = classifier;
+        public List<ITypeSymbol> EntityTypes { get; } = entityTypes;
     }
 
     /// <summary>
@@ -240,14 +251,14 @@ internal static class CodeGenerator
     /// (HasOne&lt;T&gt;()), whose configurations are then kept too. A configuration is never dropped once kept, so this
     /// ends even when a configuration changes which types are entities (a HasConversion of an entity-typed property).
     /// </summary>
-    private static AggregatedInfo WithConfigurationsOfGeneratedContexts(AggregatedInfo info)
+    private static AggregatedInfo WithConfigurationsOfGeneratedContexts(AggregatedInfo info, GenerationAnalysis analysis, ModelManifestSet manifests)
     {
         var kept = new List<EntityConfigInfo>();
         while (true)
         {
-            var candidate = new AggregatedInfo(info.DbContexts, kept.ToImmutableArray(), info.Entities, info.Compilation, info.Manifests);
+            var candidate = info.WithConfigurations(kept.ToImmutableArray());
             var entityTypes = new HashSet<ITypeSymbol>(
-                DiscoverEntityTypes(candidate, static _ => { }).EntityTypes.Select(type => type.OriginalDefinition),
+                DiscoverEntityTypes(candidate, analysis, manifests).EntityTypes.Select(type => type.OriginalDefinition),
                 SymbolEqualityComparer.Default);
             var added = info.Configurations
                 .Where(config => !kept.Contains(config) && config.EntityType != null && entityTypes.Contains(config.EntityType.OriginalDefinition))

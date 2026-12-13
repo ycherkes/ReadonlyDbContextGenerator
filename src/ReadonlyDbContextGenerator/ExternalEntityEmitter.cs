@@ -32,8 +32,7 @@ internal sealed class ExternalEntityEmitter
         "Microsoft.EntityFrameworkCore"
     ];
 
-    private readonly Compilation _compilation;
-    private readonly Lazy<Compilation> _allMembersCompilation;
+    private readonly GenerationAnalysis _analysis;
     private readonly Dictionary<string, string> _readonlyNameByMetadataName;
     private readonly EntityClassifier _classifier;
     private readonly string _namespace;
@@ -42,15 +41,13 @@ internal sealed class ExternalEntityEmitter
     private readonly Dictionary<string, string> _configuredFields = new(StringComparer.Ordinal);
     private readonly HashSet<IAssemblySymbol> _reportedReferenceAssemblies = new(SymbolEqualityComparer.Default);
 
-    public ExternalEntityEmitter(Compilation compilation, IReadOnlyDictionary<ITypeSymbol, string> generatedTypeNames,
+    public ExternalEntityEmitter(GenerationAnalysis analysis, IReadOnlyDictionary<ITypeSymbol, string> generatedTypeNames,
         EntityClassifier classifier, string generatedNamespace, IEnumerable<SyntaxNode> contextAndConfigurationSyntax,
         ModelManifestSet manifests = null)
     {
         _manifests = manifests ?? ModelManifestSet.Empty;
-        _compilation = compilation;
-        _allMembersCompilation = new Lazy<Compilation>(() =>
-            compilation.WithOptions(compilation.Options.WithMetadataImportOptions(MetadataImportOptions.All)));
-        _readonlyNameByMetadataName = generatedTypeNames.ToDictionary(pair => GetFullMetadataName(pair.Key), pair => pair.Value, StringComparer.Ordinal);
+        _analysis = analysis;
+        _readonlyNameByMetadataName = generatedTypeNames.ToDictionary(pair => SymbolHelper.GetFullMetadataName(pair.Key), pair => pair.Value, StringComparer.Ordinal);
         _classifier = classifier;
         _namespace = generatedNamespace;
         var syntaxNodes = contextAndConfigurationSyntax.ToList();
@@ -73,8 +70,8 @@ internal sealed class ExternalEntityEmitter
             reportDiagnostic(Diagnostic.Create(DiagnosticDescriptors.ExternalEntityFromReferenceAssembly, Location.None, type.ContainingAssembly.Name));
         }
 
-        var metadataName = GetFullMetadataName(type);
-        var view = _allMembersCompilation.Value.GetTypeByMetadataName(metadataName) ?? type;
+        var metadataName = SymbolHelper.GetFullMetadataName(type);
+        var view = _analysis.AllMembersCompilation.GetTypeByMetadataName(metadataName) ?? type;
         var userPart = FindUserPart(readonlyName, type.Arity);
         var userMembers = new HashSet<string>(userPart?.GetMembers().Where(m => !m.IsImplicitlyDeclared).Select(m => m.Name) ?? [], StringComparer.Ordinal);
 
@@ -174,7 +171,7 @@ internal sealed class ExternalEntityEmitter
 
                 // A collection that is not read-only (Bag<T> : ICollection<T>) cannot be cast to IReadOnlyCollection<T>:
                 // the property keeps its own type, with readonly elements.
-                if (_allMembersCompilation.Value.HasImplicitConversion(backingField.Type, property.Type))
+                if (_analysis.AllMembersCompilation.HasImplicitConversion(backingField.Type, property.Type))
                 {
                     return $"{accessibility} {Render(property.Type)} {name} => {Escape(backingField.Name)};";
                 }
@@ -184,10 +181,10 @@ internal sealed class ExternalEntityEmitter
             }
 
             // The field converts to the property type (List<IDomainEvent> to IReadOnlyCollection<IDomainEvent>).
-            if (_allMembersCompilation.Value.HasImplicitConversion(backingField.Type, property.Type))
+            if (_analysis.AllMembersCompilation.HasImplicitConversion(backingField.Type, property.Type))
             {
                 // EF Core maps a scalar property by convention only when it has a setter: keep it, as init.
-                if (property.SetMethod != null && _allMembersCompilation.Value.HasImplicitConversion(property.Type, backingField.Type))
+                if (property.SetMethod != null && _analysis.AllMembersCompilation.HasImplicitConversion(property.Type, backingField.Type))
                 {
                     var field = Escape(backingField.Name);
                     return $"{accessibility} {propertyType} {name} {{ {AccessorAccessibility(property, property.GetMethod)}get => {field}; {AccessorAccessibility(property, property.SetMethod)}init => {field} = value; }}";
@@ -204,7 +201,7 @@ internal sealed class ExternalEntityEmitter
         }
 
         // A computed property: its body is IL only. Readonly code that references it gets a getter that throws.
-        if (_referencedMembers.TryGetValue($"{GetFullMetadataName(type)}.{property.Name}", out var location))
+        if (_referencedMembers.TryGetValue($"{SymbolHelper.GetFullMetadataName(type)}.{property.Name}", out var location))
         {
             reportDiagnostic(Diagnostic.Create(DiagnosticDescriptors.ExternalMemberWithoutSource, location,
                 $"{type.ToDisplayString()}.{property.Name}", readonlyName,
@@ -291,7 +288,7 @@ internal sealed class ExternalEntityEmitter
     }
 
     private bool TryGetReadonlyName(ITypeSymbol type, out string readonlyName) =>
-        _readonlyNameByMetadataName.TryGetValue(GetFullMetadataName(type.OriginalDefinition), out readonlyName);
+        _readonlyNameByMetadataName.TryGetValue(SymbolHelper.GetFullMetadataName(type.OriginalDefinition), out readonlyName);
 
     private bool TryGetCollectionNavigationElement(ITypeSymbol type, out ITypeSymbol element)
     {
@@ -390,8 +387,7 @@ internal sealed class ExternalEntityEmitter
     };
 
     private static bool IsEntityTypeConfigurationAttribute(AttributeData attribute) =>
-        attribute.AttributeClass is { Name: "EntityTypeConfigurationAttribute" } attributeClass
-        && attributeClass.ContainingNamespace?.ToDisplayString() == "Microsoft.EntityFrameworkCore";
+        SymbolHelper.IsEfCoreAttribute(attribute, "EntityTypeConfigurationAttribute");
 
     /// <summary>
     /// Attributes of the type to copy. [EntityTypeConfiguration(typeof(X))] names a configuration of the original type,
@@ -452,19 +448,18 @@ internal sealed class ExternalEntityEmitter
 
     /// <summary>The user's own part of the partial readonly type, if they declared one in the generated namespace.</summary>
     private INamedTypeSymbol FindUserPart(string readonlyName, int arity) =>
-        _compilation.GetTypeByMetadataName($"{_namespace}.{readonlyName}{(arity > 0 ? "`" + arity : "")}");
+        _analysis.Compilation.GetTypeByMetadataName($"{_namespace}.{readonlyName}{(arity > 0 ? "`" + arity : "")}");
 
     /// <summary>The field configured for a property with <c>HasField("...")</c> or <c>[BackingField("...")]</c>.</summary>
     private string ConfiguredField(INamedTypeSymbol type, IPropertySymbol property)
     {
-        if (_configuredFields.TryGetValue($"{GetFullMetadataName(type.OriginalDefinition)}.{property.Name}", out var field))
+        if (_configuredFields.TryGetValue($"{SymbolHelper.GetFullMetadataName(type.OriginalDefinition)}.{property.Name}", out var field))
         {
             return field;
         }
 
         return property.GetAttributes()
-            .Where(attribute => attribute.AttributeClass is { Name: "BackingFieldAttribute" } attributeClass
-                                && attributeClass.ContainingNamespace?.ToDisplayString() == "Microsoft.EntityFrameworkCore")
+            .Where(attribute => SymbolHelper.IsEfCoreAttribute(attribute, "BackingFieldAttribute"))
             .Select(attribute => attribute.ConstructorArguments.FirstOrDefault().Value as string)
             .FirstOrDefault(name => name != null);
     }
@@ -475,74 +470,17 @@ internal sealed class ExternalEntityEmitter
     /// </summary>
     private void FindConfiguredFields(IEnumerable<SyntaxNode> syntaxNodes)
     {
-        foreach (var syntax in syntaxNodes)
+        foreach (var invocation in _analysis.Operations(syntaxNodes).OfType<IInvocationOperation>())
         {
-            var semanticModel = _compilation.GetSemanticModel(syntax.SyntaxTree);
-            foreach (var invocation in MemberTransferPlan.Operations(syntax, semanticModel).SelectMany(o => o.DescendantsAndSelf()).OfType<IInvocationOperation>())
+            if (invocation.TargetMethod.Name == "HasField"
+                && SymbolHelper.IsEfCoreSymbol(invocation.TargetMethod)
+                && invocation.Arguments.FirstOrDefault()?.Value.ConstantValue is { HasValue: true, Value: string field }
+                && SymbolHelper.ConfiguredPropertyOfReceivers(invocation) is { } property
+                && IsExternal(property.ContainingType))
             {
-                if (invocation.TargetMethod.Name != "HasField"
-                    || invocation.TargetMethod.ContainingNamespace?.ToDisplayString().StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal) != true
-                    || invocation.Arguments.FirstOrDefault()?.Value.ConstantValue is not { HasValue: true, Value: string field })
-                {
-                    continue;
-                }
-
-                for (var receiver = invocation.Instance as IInvocationOperation; receiver != null; receiver = receiver.Instance as IInvocationOperation)
-                {
-                    if (ConfiguredProperty(receiver) is { } property)
-                    {
-                        if (IsExternal(property.ContainingType))
-                        {
-                            _configuredFields[$"{GetFullMetadataName(property.ContainingType.OriginalDefinition)}.{property.Name}"] = field;
-                        }
-
-                        break;
-                    }
-                }
+                _configuredFields[$"{SymbolHelper.GetFullMetadataName(property.ContainingType.OriginalDefinition)}.{property.Name}"] = field;
             }
         }
-    }
-
-    /// <summary>The property a builder call configures: by lambda (<c>o =&gt; o.Lines</c>) or by name (<c>"Lines"</c>).</summary>
-    internal static IPropertySymbol ConfiguredProperty(IInvocationOperation invocation)
-    {
-        foreach (var argument in invocation.Arguments)
-        {
-            var value = argument.Value;
-            while (value is IConversionOperation or IDelegateCreationOperation)
-            {
-                value = value is IConversionOperation conversion ? conversion.Operand : ((IDelegateCreationOperation)value).Target;
-            }
-
-            if (value is IAnonymousFunctionOperation lambda
-                && lambda.Body.Operations.LastOrDefault() is IReturnOperation { ReturnedValue: { } returned })
-            {
-                while (returned is IConversionOperation conversion)
-                {
-                    returned = conversion.Operand;
-                }
-
-                return returned is IPropertyReferenceOperation { Instance: IParameterReferenceOperation } reference ? reference.Property : null;
-            }
-
-            // Property("Number") on EntityTypeBuilder<TEntity> or OwnedNavigationBuilder<TOwner, TDependent>.
-            if (value.ConstantValue is { HasValue: true, Value: string name }
-                && invocation.Instance?.Type is INamedTypeSymbol { IsGenericType: true } builder
-                && builder.TypeArguments.Last() is INamedTypeSymbol entityType)
-            {
-                for (var type = entityType; type != null; type = type.BaseType)
-                {
-                    if (type.GetMembers(name).OfType<IPropertySymbol>().FirstOrDefault() is { } property)
-                    {
-                        return property;
-                    }
-                }
-
-                return null;
-            }
-        }
-
-        return null;
     }
 
     private static readonly HashSet<string> MemberByNameMethods = new(StringComparer.Ordinal)
@@ -553,7 +491,7 @@ internal sealed class ExternalEntityEmitter
     /// <summary>The string argument of an EF builder call that names a member of the configured entity.</summary>
     private static IOperation MemberName(IInvocationOperation invocation)
         => MemberByNameMethods.Contains(invocation.TargetMethod.Name)
-           && invocation.TargetMethod.ContainingNamespace?.ToDisplayString().StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal) == true
+           && SymbolHelper.IsEfCoreSymbol(invocation.TargetMethod)
             ? invocation.Arguments.Select(a => a.Value).FirstOrDefault(v => v.ConstantValue is { HasValue: true, Value: string })
             : null;
 
@@ -561,26 +499,22 @@ internal sealed class ExternalEntityEmitter
     private Dictionary<string, Location> FindReferencedExternalMembers(IEnumerable<SyntaxNode> syntaxNodes)
     {
         var result = new Dictionary<string, Location>(StringComparer.Ordinal);
-        foreach (var syntax in syntaxNodes)
+        foreach (var operation in _analysis.Operations(syntaxNodes))
         {
-            var semanticModel = _compilation.GetSemanticModel(syntax.SyntaxTree);
-            foreach (var operation in MemberTransferPlan.Operations(syntax, semanticModel).SelectMany(o => o.DescendantsAndSelf()))
+            var (property, referenceSyntax) = operation switch
             {
-                var (property, referenceSyntax) = operation switch
-                {
-                    IPropertyReferenceOperation reference => (reference.Property, reference.Syntax),
-                    // Property("Gross"), Ignore("Gross"): a member named by a string is referenced too.
-                    IInvocationOperation invocation when MemberName(invocation) is { } name => (ConfiguredProperty(invocation), name.Syntax),
-                    _ => (null, null),
-                };
+                IPropertyReferenceOperation reference => (reference.Property, reference.Syntax),
+                // Property("Gross"), Ignore("Gross"): a member named by a string is referenced too.
+                IInvocationOperation invocation when MemberName(invocation) is { } name => (SymbolHelper.ConfiguredProperty(invocation), name.Syntax),
+                _ => (null, null),
+            };
 
-                if (property != null && IsExternal(property.ContainingType))
+            if (property != null && IsExternal(property.ContainingType))
+            {
+                var key = $"{SymbolHelper.GetFullMetadataName(property.ContainingType.OriginalDefinition)}.{property.Name}";
+                if (!result.ContainsKey(key))
                 {
-                    var key = $"{GetFullMetadataName(property.ContainingType.OriginalDefinition)}.{property.Name}";
-                    if (!result.ContainsKey(key))
-                    {
-                        result[key] = referenceSyntax!.GetLocation();
-                    }
+                    result[key] = referenceSyntax!.GetLocation();
                 }
             }
         }
@@ -591,17 +525,4 @@ internal sealed class ExternalEntityEmitter
     private static string Indent(string text) => string.Concat(text.Split('\n').Select(line => line.Length == 0 ? "" : "    " + line.TrimEnd('\r') + "\n"));
 
     private static string Escape(string name) => SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None ? "@" + name : name;
-
-    /// <summary>The name <see cref="Compilation.GetTypeByMetadataName"/> takes: namespace, nesting with '+', generic arity.</summary>
-    public static string GetFullMetadataName(ITypeSymbol type)
-    {
-        var name = type.MetadataName;
-        for (var containing = type.ContainingType; containing != null; containing = containing.ContainingType)
-        {
-            name = containing.MetadataName + "+" + name;
-        }
-
-        var containingNamespace = type.ContainingNamespace;
-        return containingNamespace == null || containingNamespace.IsGlobalNamespace ? name : containingNamespace.ToDisplayString() + "." + name;
-    }
 }
