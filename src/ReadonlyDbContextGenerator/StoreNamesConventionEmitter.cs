@@ -230,7 +230,7 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                            // A key column shared with the owner (table splitting) follows the owner's property, explicit or restored.");
             builder.AppendLine("                            && (store == null || property.FindSharedStoreObjectRootProperty(store.Value) is not { } root || root == property)");
             builder.AppendLine("                            && (store == null ? property.GetColumnName() : property.GetColumnName(store.Value)) is { } column");
-            builder.AppendLine("                            && ((property.IsShadowProperty() && IsByConvention(property.GetConfigurationSource())) || column != property.Name)");
+            builder.AppendLine("                            && (IsCreatedByConvention(property) || column != property.Name)");
             builder.AppendLine("                            && OriginalColumn(entityType, property, column) is { } originalColumn)");
             builder.AppendLine("                        {");
             builder.AppendLine("                            // A name EF Core chose for this table only (a TPH sibling clash) is an override for the table.");
@@ -272,7 +272,7 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                    if (foreignKey.DependentToPrincipal is { } navigation) names.Add(navigation.Name);");
             builder.AppendLine("                    foreach (var skipNavigation in foreignKey.GetReferencingSkipNavigations())");
             builder.AppendLine("                    {");
-            builder.AppendLine("                        if (skipNavigation.Inverse is { } inverse) names.Add(inverse.Name);");
+            builder.AppendLine("                        if (skipNavigation.Inverse is { } inverse && HasClrMember(inverse)) names.Add(inverse.Name);");
             builder.AppendLine("                    }");
             builder.AppendLine("                }");
             builder.AppendLine();
@@ -310,7 +310,7 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                global::Microsoft.EntityFrameworkCore.Metadata.IConventionProperty property,");
             builder.AppendLine("                int depth)");
             builder.AppendLine("            {");
-            builder.AppendLine("                if (!property.IsShadowProperty() || !IsByConvention(property.GetConfigurationSource()) || depth > 8)");
+            builder.AppendLine("                if (!IsCreatedByConvention(property) || depth > 8)");
             builder.AppendLine("                {");
             builder.AppendLine("                    return property.Name;");
             builder.AppendLine("                }");
@@ -325,7 +325,8 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                    var navigation = foreignKey.DependentToPrincipal?.Name;");
             builder.AppendLine("                    foreach (var skipNavigation in foreignKey.GetReferencingSkipNavigations())");
             builder.AppendLine("                    {");
-            builder.AppendLine("                        navigation ??= skipNavigation.Inverse?.Name;");
+            builder.AppendLine("                        // The inverse of a unidirectional many-to-many has no CLR member: EF Core names it after the type.");
+            builder.AppendLine("                        if (skipNavigation.Inverse is { } inverse && HasClrMember(inverse)) navigation ??= inverse.Name;");
             builder.AppendLine("                        break;");
             builder.AppendLine("                    }");
             builder.AppendLine();
@@ -413,6 +414,16 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                return (name.Substring(0, end), name.Substring(end));");
             builder.AppendLine("            }");
             builder.AppendLine();
+            builder.AppendLine("            private static bool HasClrMember(global::Microsoft.EntityFrameworkCore.Metadata.IConventionSkipNavigation navigation) =>");
+            builder.AppendLine("                navigation.PropertyInfo != null || navigation.FieldInfo != null;");
+            builder.AppendLine();
+            builder.AppendLine("            /// <summary>");
+            builder.AppendLine("            /// A property without a CLR member that EF Core created: a shadow foreign key, or an indexer foreign key of an");
+            builder.AppendLine("            /// implicit many-to-many join entity (a property bag).");
+            builder.AppendLine("            /// </summary>");
+            builder.AppendLine("            private static bool IsCreatedByConvention(global::Microsoft.EntityFrameworkCore.Metadata.IConventionProperty property) =>");
+            builder.AppendLine("                (property.IsShadowProperty() || property.IsIndexerProperty()) && IsByConvention(property.GetConfigurationSource());");
+            builder.AppendLine();
             builder.AppendLine("            /// <summary>The name, numbered like EF Core numbers it when another member of the type has it.</summary>");
             builder.AppendLine("            private static string Uniquify(");
             builder.AppendLine("                global::Microsoft.EntityFrameworkCore.Metadata.IConventionEntityType entityType,");
@@ -440,7 +451,7 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                    // A shadow key EF Core created has its readonly name here, not its original one: its column, checked below,");
             builder.AppendLine("                    // holds the original name once it is restored.");
             builder.AppendLine("                    if (member is global::Microsoft.EntityFrameworkCore.Metadata.IConventionProperty other");
-            builder.AppendLine("                        && other.IsShadowProperty() && other.IsForeignKey() && IsByConvention(other.GetConfigurationSource()))");
+            builder.AppendLine("                        && IsCreatedByConvention(other) && other.IsForeignKey())");
             builder.AppendLine("                    {");
             builder.AppendLine("                        continue;");
             builder.AppendLine("                    }");
@@ -459,7 +470,7 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                        // A shadow key still to be restored has its readonly name as its column for now (ReadOnlyCustomerId of");
             builder.AppendLine("                        // Customer, while the key of ReadOnlyCustomer is restored to ReadOnlyCustomerId).");
             builder.AppendLine("                        if (other.GetColumnName() == other.Name");
-            builder.AppendLine("                            && other.IsShadowProperty() && other.IsForeignKey() && IsByConvention(other.GetConfigurationSource())");
+            builder.AppendLine("                            && IsCreatedByConvention(other) && other.IsForeignKey()");
             builder.AppendLine("                            && Restore(other.Name, NavigationNames(type, other)) != null)");
             builder.AppendLine("                        {");
             builder.AppendLine("                            continue;");
