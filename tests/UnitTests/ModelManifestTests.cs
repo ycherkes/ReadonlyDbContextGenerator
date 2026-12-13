@@ -1,4 +1,4 @@
-using System.Collections.Immutable;
+﻿using System.Collections.Immutable;
 using System.Reflection;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Text;
@@ -271,6 +271,17 @@ public class ModelManifestTests
         Assert.Contains("field 'Shop.Domain.Order.lines' does not exist", warning.GetMessage());
         Assert.EndsWith("ShopContext.readonlymodel.json", warning.Location.GetLineSpan().Path);
         Assert.Contains("Lines => throw new global::System.NotSupportedException(", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+    }
+
+    [Fact]
+    public void AManifestMemberOfAnUnknownKindMakesTheManifestUnreadable()
+    {
+        var manifest = Manifest("""{ "name": "Lines", "kind": "navigations", "field": "items" }""");
+
+        var (result, _) = Generate(Infrastructure, "UnknownMemberKind", ("Shop.Infrastructure.ShopContext.readonlymodel.json", manifest));
+
+        var error = Assert.Single(result.Diagnostics, d => d.Id == "RDCTX007");
+        Assert.Contains("member 'Shop.Domain.Order.Lines' has an unknown kind 'navigations'", error.GetMessage());
     }
 
     [Fact]

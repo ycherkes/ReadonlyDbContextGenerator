@@ -21,33 +21,33 @@ namespace ReadonlyDbContextGenerator;
 /// </summary>
 internal sealed class EntityClassifier
 {
-    private const string ValueConverterMetadataName = "Microsoft.EntityFrameworkCore.Storage.ValueConversion.ValueConverter`2";
-
     private readonly HashSet<ITypeSymbol> _listedEntities;
     private readonly HashSet<ITypeSymbol> _convertedTypes;
+    private readonly HashSet<ITypeSymbol> _mappedTypes;
     private readonly HashSet<IAssemblySymbol> _entityAssemblies;
 
-    private EntityClassifier(HashSet<ITypeSymbol> listedEntities, HashSet<ITypeSymbol> convertedTypes, HashSet<IAssemblySymbol> entityAssemblies)
+    private EntityClassifier(IReadOnlyList<EntityInfo> entities, HashSet<ITypeSymbol> convertedTypes, HashSet<ITypeSymbol> mappedTypes)
     {
-        _listedEntities = listedEntities;
         _convertedTypes = convertedTypes;
-        _entityAssemblies = entityAssemblies;
-    }
-
-    public static EntityClassifier Create(IReadOnlyList<EntityInfo> entities, IEnumerable<SyntaxNode> contextAndConfigurationSyntax, Compilation compilation,
-        ModelManifestSet manifests = null)
-    {
-        var listed = new HashSet<ITypeSymbol>(entities.Select(entity => entity.Type.OriginalDefinition), SymbolEqualityComparer.Default);
-        var assemblies = new HashSet<IAssemblySymbol>(
+        _mappedTypes = mappedTypes;
+        _listedEntities = new HashSet<ITypeSymbol>(entities.Select(entity => entity.Type.OriginalDefinition), SymbolEqualityComparer.Default);
+        _listedEntities.UnionWith(mappedTypes);
+        _entityAssemblies = new HashSet<IAssemblySymbol>(
             entities.Where(entity => entity.Type.DeclaringSyntaxReferences.Length == 0).Select(entity => entity.Type.ContainingAssembly).Where(assembly => assembly != null),
             SymbolEqualityComparer.Default);
-        var converted = FindConvertedTypes(contextAndConfigurationSyntax, compilation);
+    }
+
+    public static EntityClassifier Create(IReadOnlyList<EntityInfo> entities, IEnumerable<SyntaxNode> contextAndConfigurationSyntax, GenerationAnalysis analysis,
+        ModelManifestSet manifests = null)
+    {
+        var converted = FindConvertedTypes(contextAndConfigurationSyntax, analysis);
+        var mapped = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
 
         // A manifest knows exactly which types the model maps as entities and which it stores through a conversion,
         // also when that is configured where the generator does not look (a base context or a convention elsewhere).
         foreach (var name in manifests?.ConvertedTypeNames ?? [])
         {
-            if (compilation.GetTypeByMetadataName(name) is { IsReferenceType: true, SpecialType: SpecialType.None } type)
+            if (analysis.Compilation.GetTypeByMetadataName(name) is { IsReferenceType: true, SpecialType: SpecialType.None } type)
             {
                 converted.Add(type.OriginalDefinition);
             }
@@ -55,14 +55,17 @@ internal sealed class EntityClassifier
 
         foreach (var name in manifests?.MappedTypeNames ?? [])
         {
-            if (compilation.GetTypeByMetadataName(name) is { } type)
+            if (analysis.Compilation.GetTypeByMetadataName(name) is { } type)
             {
-                listed.Add(type.OriginalDefinition);
+                mapped.Add(type.OriginalDefinition);
             }
         }
 
-        return new EntityClassifier(listed, converted, assemblies);
+        return new EntityClassifier(entities, converted, mapped);
     }
+
+    /// <summary>The same classification for more listed entities: converted types do not depend on them.</summary>
+    public EntityClassifier WithEntities(IReadOnlyList<EntityInfo> entities) => new(entities, _convertedTypes, _mappedTypes);
 
     public bool IsConverted(ITypeSymbol type) => type != null && _convertedTypes.Contains(type.OriginalDefinition);
 
@@ -102,34 +105,29 @@ internal sealed class EntityClassifier
     };
 
     /// <summary>Entity types named by Fluent API calls in contexts and configurations (see <see cref="EntityTypeMethods"/>).</summary>
-    public IReadOnlyList<INamedTypeSymbol> FindConfiguredEntityTypes(IEnumerable<SyntaxNode> contextAndConfigurationSyntax, Compilation compilation)
+    public IReadOnlyList<INamedTypeSymbol> FindConfiguredEntityTypes(IEnumerable<SyntaxNode> contextAndConfigurationSyntax, GenerationAnalysis analysis)
     {
         var result = new List<INamedTypeSymbol>();
         var seen = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
-        foreach (var syntax in contextAndConfigurationSyntax)
+        foreach (var operation in analysis.Operations(contextAndConfigurationSyntax))
         {
-            var semanticModel = compilation.GetSemanticModel(syntax.SyntaxTree);
-            foreach (var operation in MemberTransferPlan.Operations(syntax, semanticModel).SelectMany(o => o.DescendantsAndSelf()))
+            if (operation is not IInvocationOperation invocation
+                || !EntityTypeMethods.Contains(invocation.TargetMethod.Name)
+                || !SymbolHelper.IsEfCoreSymbol(invocation.TargetMethod))
             {
-                if (operation is not IInvocationOperation invocation
-                    || !EntityTypeMethods.Contains(invocation.TargetMethod.Name)
-                    || invocation.TargetMethod.ContainingNamespace?.ToDisplayString() is not { } methodNamespace
-                    || !methodNamespace.StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal))
-                {
-                    continue;
-                }
+                continue;
+            }
 
-                foreach (var typeArgument in invocation.TargetMethod.TypeArguments)
-                {
-                    Add(typeArgument);
-                }
+            foreach (var typeArgument in invocation.TargetMethod.TypeArguments)
+            {
+                Add(typeArgument);
+            }
 
-                foreach (var argument in invocation.Arguments)
+            foreach (var argument in invocation.Arguments)
+            {
+                if (argument.Value is ITypeOfOperation typeOf)
                 {
-                    if (argument.Value is ITypeOfOperation typeOf)
-                    {
-                        Add(typeOf.TypeOperand);
-                    }
+                    Add(typeOf.TypeOperand);
                 }
             }
         }
@@ -167,87 +165,56 @@ internal sealed class EntityClassifier
     /// declared in the project, the type of a property configured with <c>HasConversion</c>, and the type of
     /// <c>Properties&lt;T&gt;()</c> or <c>Properties(typeof(T))</c> in <c>ConfigureConventions</c>.
     /// </summary>
-    private static HashSet<ITypeSymbol> FindConvertedTypes(IEnumerable<SyntaxNode> contextAndConfigurationSyntax, Compilation compilation)
+    private static HashSet<ITypeSymbol> FindConvertedTypes(IEnumerable<SyntaxNode> contextAndConfigurationSyntax, GenerationAnalysis analysis)
     {
         var result = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
-        var valueConverter = compilation.GetTypeByMetadataName(ValueConverterMetadataName);
+        var valueConverter = analysis.ValueConverter;
         if (valueConverter == null)
         {
             return result;
         }
 
-        foreach (var type in AllSourceTypes(compilation.Assembly.GlobalNamespace))
+        foreach (var modelType in analysis.SourceConverterModelTypes)
         {
-            for (var current = type.BaseType; current != null; current = current.BaseType)
-            {
-                if (SymbolEqualityComparer.Default.Equals(current.OriginalDefinition, valueConverter))
-                {
-                    AddReferenceType(current.TypeArguments[0]);
-                    break;
-                }
-            }
+            AddReferenceType(modelType);
         }
 
-        foreach (var syntax in contextAndConfigurationSyntax)
+        foreach (var invocation in analysis.Operations(contextAndConfigurationSyntax).OfType<IInvocationOperation>())
         {
-            var semanticModel = compilation.GetSemanticModel(syntax.SyntaxTree);
-            foreach (var operation in MemberTransferPlan.Operations(syntax, semanticModel).SelectMany(o => o.DescendantsAndSelf()))
+            if (invocation.TargetMethod.Name == "HasConversion"
+                && invocation.Instance?.Type is INamedTypeSymbol { IsGenericType: true } builder
+                && builder.TypeArguments.Length == 1)
             {
-                if (operation is not IInvocationOperation invocation)
-                {
-                    continue;
-                }
+                AddReferenceType(builder.TypeArguments[0]);
+            }
+            else if (invocation.TargetMethod.Name == "HasConversion" && SymbolHelper.IsEfCoreSymbol(invocation.TargetMethod))
+            {
+                // A non-generic PropertyBuilder (Property("Id")): the type of the property it configures, and the model
+                // type of a converter given as an instance, a type argument or a typeof.
+                AddReferenceType(SymbolHelper.ConfiguredPropertyOfReceivers(invocation)?.Type);
 
-                if (invocation.TargetMethod.Name == "HasConversion"
-                    && invocation.Instance?.Type is INamedTypeSymbol { IsGenericType: true } builder
-                    && builder.TypeArguments.Length == 1)
-                {
-                    AddReferenceType(builder.TypeArguments[0]);
-                }
-                else if (invocation.TargetMethod.Name == "HasConversion"
-                         && invocation.TargetMethod.ContainingNamespace?.ToDisplayString().StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal) == true)
-                {
-                    // A non-generic PropertyBuilder (Property("Id")): the type of the property it configures, and the model
-                    // type of a converter given as an instance, a type argument or a typeof.
-                    for (var receiver = invocation.Instance as IInvocationOperation; receiver != null; receiver = receiver.Instance as IInvocationOperation)
+                var converters = invocation.TargetMethod.TypeArguments
+                    .Concat(invocation.Arguments.Select(argument => argument.Value switch
                     {
-                        if (ExternalEntityEmitter.ConfiguredProperty(receiver) is { } property)
-                        {
-                            AddReferenceType(property.Type);
-                            break;
-                        }
-                    }
-
-                    var converters = invocation.TargetMethod.TypeArguments
-                        .Concat(invocation.Arguments.Select(argument => argument.Value switch
-                        {
-                            ITypeOfOperation typeOf => typeOf.TypeOperand,
-                            IConversionOperation conversion => conversion.Operand.Type,
-                            var value => value.Type,
-                        }));
-                    foreach (var converter in converters)
-                    {
-                        for (var current = converter as INamedTypeSymbol; current != null; current = current.BaseType)
-                        {
-                            if (SymbolEqualityComparer.Default.Equals(current.OriginalDefinition, valueConverter))
-                            {
-                                AddReferenceType(current.TypeArguments[0]);
-                                break;
-                            }
-                        }
-                    }
-                }
-                else if (invocation.TargetMethod is { Name: "Properties", IsGenericMethod: true, TypeArguments.Length: 1 })
+                        ITypeOfOperation typeOf => typeOf.TypeOperand,
+                        IConversionOperation conversion => conversion.Operand.Type,
+                        var value => value.Type,
+                    }));
+                foreach (var converter in converters)
                 {
-                    AddReferenceType(invocation.TargetMethod.TypeArguments[0]);
+                    AddReferenceType(SymbolHelper.ValueConverterModelType(converter, valueConverter));
                 }
-                else if (invocation.TargetMethod is { Name: "Properties", IsGenericMethod: false }
-                         && invocation.TargetMethod.ContainingNamespace?.ToDisplayString().StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal) == true
-                         && invocation.Arguments.FirstOrDefault()?.Value is ITypeOfOperation typeOf)
-                {
-                    // Properties(typeof(CustomerId)) in ConfigureConventions.
-                    AddReferenceType(typeOf.TypeOperand);
-                }
+            }
+            else if (invocation.TargetMethod is { Name: "Properties", IsGenericMethod: true, TypeArguments.Length: 1 })
+            {
+                AddReferenceType(invocation.TargetMethod.TypeArguments[0]);
+            }
+            else if (invocation.TargetMethod is { Name: "Properties", IsGenericMethod: false }
+                     && SymbolHelper.IsEfCoreSymbol(invocation.TargetMethod)
+                     && invocation.Arguments.FirstOrDefault()?.Value is ITypeOfOperation typeOf)
+            {
+                // Properties(typeof(CustomerId)) in ConfigureConventions.
+                AddReferenceType(typeOf.TypeOperand);
             }
         }
 
@@ -258,34 +225,6 @@ internal sealed class EntityClassifier
             if (type is { IsReferenceType: true, SpecialType: SpecialType.None })
             {
                 result.Add(type.OriginalDefinition);
-            }
-        }
-    }
-
-    private static IEnumerable<INamedTypeSymbol> AllSourceTypes(INamespaceSymbol namespaceSymbol)
-    {
-        foreach (var type in namespaceSymbol.GetTypeMembers())
-        {
-            foreach (var nested in WithNested(type))
-            {
-                yield return nested;
-            }
-        }
-
-        foreach (var child in namespaceSymbol.GetNamespaceMembers())
-        {
-            foreach (var type in AllSourceTypes(child))
-            {
-                yield return type;
-            }
-        }
-
-        static IEnumerable<INamedTypeSymbol> WithNested(INamedTypeSymbol type)
-        {
-            yield return type;
-            foreach (var nested in type.GetTypeMembers().SelectMany(WithNested))
-            {
-                yield return nested;
             }
         }
     }

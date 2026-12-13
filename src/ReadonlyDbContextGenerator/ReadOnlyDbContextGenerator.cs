@@ -116,14 +116,12 @@ public class ReadOnlyDbContextGenerator : IIncrementalGenerator
                 // Manifests of contexts that are left out are not checked; a manifest of a context the project does not
                 // have is still reported as out of date.
                 var leftOut = new HashSet<string>(
-                    allContexts.Except(dbContexts).Select(dbContext => ExternalEntityEmitter.GetFullMetadataName(dbContext.TypeSymbol)),
+                    allContexts.Except(dbContexts).Select(dbContext => SymbolHelper.GetFullMetadataName(dbContext.TypeSymbol)),
                     StringComparer.Ordinal);
                 var usedManifests = manifestFiles.Where(manifest => manifest?.Context == null || !leftOut.Contains(manifest.Context)).ToImmutableArray();
 
-                return new AggregatedInfo(dbContexts!, configs, aggregatedEntities, combined.Right, usedManifests)
-                {
-                    ExcludesContexts = dbContexts.Length < allContexts.Length
-                };
+                return new AggregatedInfo(dbContexts!, configs, aggregatedEntities, combined.Right, usedManifests,
+                    excludesContexts: dbContexts.Length < allContexts.Length);
             })
             .WithTrackingName("GenerationModel");
 
