@@ -170,6 +170,13 @@ namespace UnitTests
         public List<StoreBadge> Badges { get; set; } = new();
     }
 
+    /// <summary>A property mapped to the column the shadow key would get: EF Core numbers the key's column.</summary>
+    public sealed class StoreBill
+    {
+        public int Id { get; set; }
+        public int? LegacyBookId { get; set; }
+    }
+
     /// <summary>A dependent of the shared entity named "ReadOnlyStoreBook": its key keeps the shared entity's name.</summary>
     public sealed class StoreLoan
     {
@@ -293,6 +300,11 @@ namespace UnitTests
             modelBuilder.Entity<StoreShift>().HasOne<StoreClerk>().WithMany();
             modelBuilder.Entity<StoreShift>().HasOne<ReadOnlyStoreClerk>().WithMany();
             modelBuilder.Entity<StoreLoan>().HasOne("ReadOnlyStoreBook", null).WithMany();
+            modelBuilder.Entity<StoreBill>(bill =>
+            {
+                bill.Property(b => b.LegacyBookId).HasColumnName("StoreBookId");
+                bill.HasOne<StoreBook>().WithMany();
+            });
             modelBuilder.Entity<StoreCourse>().HasMany(c => c.Badges).WithMany();
             modelBuilder.Entity<StoreIssue>().UseTptMappingStrategy();
             modelBuilder.Entity<StoreBugIssue>();
@@ -348,6 +360,8 @@ namespace UnitTests
             Assert.Contains("StoreShift.StoreClerkId", expected);
             Assert.Contains("StoreShift.ReadOnlyStoreClerkId", expected);
             Assert.Contains("StoreLoan.ReadOnlyStoreBookId", expected);
+            // EF Core gives the shadow key its own column (StoreBookId1) next to the explicit StoreBookId: the same in both models.
+            Assert.Contains("StoreBill.StoreBookId1", expected);
             Assert.Contains("StoreBadgeStoreCourse.StoreCourseId", expected);
             Assert.Contains("StoreBugIssue.ClientId", expected);
             Assert.Contains("StoreFeatureIssue.ClientId", expected);
