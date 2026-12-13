@@ -53,7 +53,7 @@ internal sealed class EntityClassifier
             }
         }
 
-        foreach (var name in manifests?.EntityTypeNames ?? [])
+        foreach (var name in manifests?.MappedTypeNames ?? [])
         {
             if (compilation.GetTypeByMetadataName(name) is { } type)
             {

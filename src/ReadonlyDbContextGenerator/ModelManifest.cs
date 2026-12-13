@@ -420,9 +420,12 @@ internal sealed class ModelManifestSet
         return new ModelManifestSet(valid, members);
     }
 
-    /// <summary>Metadata names of the CLR types of entity types (owned types included).</summary>
-    public IEnumerable<string> EntityTypeNames => Manifests.SelectMany(manifest => manifest.EntityTypes)
-        .Where(entityType => !entityType.IsComplex).Select(entityType => entityType.ClrType).Distinct();
+    /// <summary>
+    /// Metadata names of the CLR types that get readonly counterparts: entity types (owned types included) and complex
+    /// types, which the generator finds as it finds types named by <c>ComplexProperty</c>.
+    /// </summary>
+    public IEnumerable<string> MappedTypeNames => Manifests.SelectMany(manifest => manifest.EntityTypes)
+        .Select(entityType => entityType.ClrType).Distinct();
 
     /// <summary>
     /// Metadata names of the CLR types of properties stored through a value conversion, from every valid manifest: a

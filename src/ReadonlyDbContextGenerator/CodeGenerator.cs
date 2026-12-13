@@ -34,8 +34,8 @@ internal static class CodeGenerator
 
         // Entity types that only the Fluent API names (derived TPH types in HasValue<T>, HasOne<T>().WithMany()
         // targets, ...) are entities too, even without a DbSet or a navigation pointing at them.
-        // A model manifest lists every entity type of the model.
-        var manifestEntityTypes = manifests.EntityTypeNames
+        // A model manifest lists every entity type and complex type of the model.
+        var manifestEntityTypes = manifests.MappedTypeNames
             .Select(name => info.Compilation.GetTypeByMetadataName(name))
             .Where(type => type is { TypeKind: TypeKind.Class } && (SyntaxHelper.FindEntityClassOrInterface(type) != null || EntityClassifier.IsExternalClass(type)) && !classifier.IsConverted(type));
         var configuredEntities = classifier.FindConfiguredEntityTypes(contextAndConfigurationSyntax, info.Compilation)

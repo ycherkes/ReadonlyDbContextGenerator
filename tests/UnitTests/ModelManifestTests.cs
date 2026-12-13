@@ -390,6 +390,70 @@ public class ModelManifestTests
     }
 
     [Fact]
+    public void ComplexTypesOfTheManifestFromAnotherAssemblyGetReadonlyCounterparts()
+    {
+        // GeoPoint lives in its own assembly and is a complex type by configuration this project does not contain.
+        var geo = Emit(GeneratorHarness.CreateCompilation("Shop.Geo", GeneratorHarness.Parse("""
+            namespace Shop.Geo
+            {
+                public class GeoPoint
+                {
+                    private GeoPoint() { }
+                    public GeoPoint(double x) { X = x; }
+                    public double X { get; private set; }
+                }
+            }
+            """)));
+        var places = GeneratorHarness.CreateCompilation("Shop.Places", GeneratorHarness.Parse("""
+            namespace Shop.Places
+            {
+                public class Place
+                {
+                    private Place() { }
+                    public int Id { get; private set; }
+                    public Shop.Geo.GeoPoint Point { get; private set; } = null!;
+                }
+            }
+            """)).AddReferences(MetadataReference.CreateFromImage(geo));
+        var infrastructure = GeneratorHarness.CreateCompilation("PlacesInfrastructure", GeneratorHarness.Parse("""
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Shop.Infrastructure
+            {
+                public class PlacesContext : DbContext
+                {
+                    public DbSet<Shop.Places.Place> Places { get; set; } = null!;
+                }
+            }
+            """)).AddReferences(MetadataReference.CreateFromImage(geo), MetadataReference.CreateFromImage(Emit(places)));
+        var manifest = """
+            {
+              "formatVersion": 1,
+              "context": "Shop.Infrastructure.PlacesContext",
+              "entityTypes": [
+                { "clrType": "Shop.Places.Place", "members": [
+                  { "name": "Id", "kind": "property", "field": "<Id>k__BackingField", "clrType": "System.Int32" },
+                  { "name": "Point", "kind": "complex", "field": "<Point>k__BackingField", "clrType": "Shop.Geo.GeoPoint" } ] }
+              ],
+              "complexTypes": [
+                { "clrType": "Shop.Geo.GeoPoint", "members": [ { "name": "X", "kind": "property", "field": "<X>k__BackingField", "clrType": "System.Double" } ] }
+              ]
+            }
+            """;
+
+        var driver = GeneratorHarness.CreateDriver()
+            .AddAdditionalTexts([new InMemoryAdditionalText(Path.Combine("C:", "src", "PlacesContext.readonlymodel.json"), manifest)])
+            .RunGeneratorsAndUpdateCompilation(infrastructure, out var output, out _);
+        var result = driver.GetRunResult().Results.Single();
+
+        Assert.Empty(output.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        Assert.Empty(result.Diagnostics);
+        Assert.Contains(result.GeneratedSources, s => s.HintName == "ReadOnlyGeoPoint.g.cs");
+        var place = result.GeneratedSource("ReadOnlyPlace.g.cs");
+        Assert.True(place.Contains("ReadOnlyGeoPoint Point"), place);
+    }
+
+    [Fact]
     public void ConflictingFieldsDoNotDropTheConversionOfAMember()
     {
         var infrastructure = """
