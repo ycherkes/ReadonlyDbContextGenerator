@@ -336,7 +336,9 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                    if (!property.Name.StartsWith(name, global::System.StringComparison.Ordinal)) continue;");
             builder.AppendLine("                    if (!IsUniquifier(property.Name.Substring(name.Length))) continue;");
             builder.AppendLine();
-            builder.AppendLine("                    var originalBase = navigation ?? Restore(baseName, NoNames) ?? baseName;");
+            builder.AppendLine("                    // The name of a shared-type entity is given explicitly: it is the same in both models.");
+            builder.AppendLine("                    var originalBase = navigation");
+            builder.AppendLine("                        ?? (foreignKey.PrincipalEntityType.HasSharedClrType ? baseName : Restore(baseName, NoNames) ?? baseName);");
             builder.AppendLine("                    return Uniquify(entityType, property, ForeignKeyPropertyName(originalBase, OriginalPropertyName(foreignKey.PrincipalEntityType, key, depth + 1)));");
             builder.AppendLine("                }");
             builder.AppendLine();
