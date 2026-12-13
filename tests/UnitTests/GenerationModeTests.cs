@@ -139,6 +139,54 @@ public class GenerationModeTests
     }
 
     [Fact]
+    public async Task ConfigurationSelectionEndsWhenAConfigurationMakesItsEntityAConvertedType()
+    {
+        // NodeConfiguration converts a Node-typed property: with it, Node is a converted type and not an entity, so the
+        // configuration is not needed; without it, Node is an entity again.
+        var sources = """
+            using Microsoft.EntityFrameworkCore;
+            using Microsoft.EntityFrameworkCore.Metadata.Builders;
+
+            namespace Graph
+            {
+                public class Node
+                {
+                    public int Id { get; set; }
+                    public Node? Next { get; set; }
+                }
+
+                public class Root
+                {
+                    public int Id { get; set; }
+                    public Node Node { get; set; } = null!;
+                }
+
+                public class NodeConfiguration : IEntityTypeConfiguration<Node>
+                {
+                    public void Configure(EntityTypeBuilder<Node> builder) =>
+                        builder.Property(n => n.Next).HasConversion(n => n!.Id, id => null!);
+                }
+
+                [ReadonlyDbContextGenerator.GenerateReadOnly]
+                public class GraphContext : DbContext
+                {
+                    public DbSet<Root> Roots { get; set; } = null!;
+                }
+
+                public class OtherContext : DbContext
+                {
+                }
+            }
+            """;
+        var compilation = GeneratorHarness.CreateCompilation("Graph", GeneratorHarness.Parse(sources));
+
+        var run = Task.Run(() => CreateDriver(mode: null).RunGenerators(compilation).GetRunResult());
+
+        Assert.True(await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(30))) == run, "The generator did not finish.");
+        Assert.True(Generates(HintNames(run.Result.Results.Single()), "ReadOnlyGraphContext"));
+    }
+
+    [Fact]
     public void AttributeModeWithoutMarkedContextsGeneratesOnlyTheAttribute()
     {
         var result = Run(Contexts(), mode: "Attribute");

@@ -237,26 +237,27 @@ internal static class CodeGenerator
 
     /// <summary>
     /// The configurations of entities of the generated contexts. A kept configuration can name more entity types
-    /// (HasOne&lt;T&gt;()), whose configurations are then kept too.
+    /// (HasOne&lt;T&gt;()), whose configurations are then kept too. A configuration is never dropped once kept, so this
+    /// ends even when a configuration changes which types are entities (a HasConversion of an entity-typed property).
     /// </summary>
     private static AggregatedInfo WithConfigurationsOfGeneratedContexts(AggregatedInfo info)
     {
-        var kept = ImmutableArray<EntityConfigInfo>.Empty;
+        var kept = new List<EntityConfigInfo>();
         while (true)
         {
-            var candidate = new AggregatedInfo(info.DbContexts, kept, info.Entities, info.Compilation, info.Manifests);
+            var candidate = new AggregatedInfo(info.DbContexts, kept.ToImmutableArray(), info.Entities, info.Compilation, info.Manifests);
             var entityTypes = new HashSet<ITypeSymbol>(
                 DiscoverEntityTypes(candidate, static _ => { }).EntityTypes.Select(type => type.OriginalDefinition),
                 SymbolEqualityComparer.Default);
-            var next = info.Configurations
-                .Where(config => config.EntityType != null && entityTypes.Contains(config.EntityType.OriginalDefinition))
-                .ToImmutableArray();
-            if (next.Length == kept.Length)
+            var added = info.Configurations
+                .Where(config => !kept.Contains(config) && config.EntityType != null && entityTypes.Contains(config.EntityType.OriginalDefinition))
+                .ToList();
+            if (added.Count == 0)
             {
                 return candidate;
             }
 
-            kept = next;
+            kept.AddRange(added);
         }
     }
 
