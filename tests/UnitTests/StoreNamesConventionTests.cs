@@ -137,6 +137,27 @@ namespace UnitTests
         public int Id { get; set; }
     }
 
+    /// <summary>TPT siblings with a navigation of one name: each table has its own ClientId.</summary>
+    public sealed class StoreClient
+    {
+        public int Id { get; set; }
+    }
+
+    public abstract class StoreIssue
+    {
+        public int Id { get; set; }
+    }
+
+    public sealed class StoreBugIssue : StoreIssue
+    {
+        public StoreClient? Client { get; set; }
+    }
+
+    public sealed class StoreFeatureIssue : StoreIssue
+    {
+        public StoreClient? Client { get; set; }
+    }
+
     /// <summary>A dependent of the shared entity named "ReadOnlyStoreBook": its key keeps the shared entity's name.</summary>
     public sealed class StoreLoan
     {
@@ -224,6 +245,9 @@ namespace UnitTests
             modelBuilder.Entity<StoreShift>().HasOne<StoreClerk>().WithMany();
             modelBuilder.Entity<StoreShift>().HasOne<ReadOnlyStoreClerk>().WithMany();
             modelBuilder.Entity<StoreLoan>().HasOne("ReadOnlyStoreBook", null).WithMany();
+            modelBuilder.Entity<StoreIssue>().UseTptMappingStrategy();
+            modelBuilder.Entity<StoreBugIssue>();
+            modelBuilder.Entity<StoreFeatureIssue>();
             modelBuilder.Entity<StoreParcel>(parcel =>
             {
                 parcel.Property(p => p.Id).HasColumnName("ReadOnlyStoreParcelId");
@@ -275,6 +299,8 @@ namespace UnitTests
             Assert.Contains("StoreShift.StoreClerkId", expected);
             Assert.Contains("StoreShift.ReadOnlyStoreClerkId", expected);
             Assert.Contains("StoreLoan.ReadOnlyStoreBookId", expected);
+            Assert.Contains("StoreBugIssue.ClientId", expected);
+            Assert.Contains("StoreFeatureIssue.ClientId", expected);
             Assert.Contains("ReadOnlyStorePage.Id", expected);
             Assert.Contains("StorePage.Id", expected);
             Assert.Equal(2, expected.Count(column => column.StartsWith("StoreDocument.", StringComparison.Ordinal) && column.EndsWith("Code", StringComparison.Ordinal)));
