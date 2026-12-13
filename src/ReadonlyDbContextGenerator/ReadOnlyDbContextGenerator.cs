@@ -18,6 +18,20 @@ public class ReadOnlyDbContextGenerator : IIncrementalGenerator
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
+        context.RegisterPostInitializationOutput(static postInit =>
+            postInit.AddSource($"{GenerationModeOptions.AttributeMetadataName}.g.cs", GenerationModeOptions.AttributeSource));
+
+        var mode = context.AnalyzerConfigOptionsProvider
+            .Select(static (options, _) => GenerationModeOptions.Read(options))
+            .WithTrackingName("GenerationMode");
+        context.RegisterSourceOutput(mode, static (spc, read) =>
+        {
+            if (read.UnknownValue != null)
+            {
+                spc.ReportDiagnostic(Diagnostic.Create(DiagnosticDescriptors.UnknownGenerationMode, Location.None, read.UnknownValue));
+            }
+        });
+
         var classesWithBaseList = context.SyntaxProvider.CreateSyntaxProvider(
             predicate: static (s, _) => SyntaxHelper.IsClassWithBaseList(s),
             transform: static (generatorSyntaxContext, _) => (ClassDeclarationSyntax)generatorSyntaxContext.Node
@@ -81,13 +95,15 @@ public class ReadOnlyDbContextGenerator : IIncrementalGenerator
             .Combine(entityConfigs.Collect())
             .Combine(context.CompilationProvider)
             .Combine(manifests)
-            .Select(static (withManifests, _) =>
+            .Combine(mode)
+            .Select(static (withMode, _) =>
             {
-                var (combined, manifestFiles) = withManifests;
-                var dbContexts = combined.Left.Left
+                var ((combined, manifestFiles), (generationMode, _)) = withMode;
+                var allContexts = combined.Left.Left
                     .GroupBy(dbContext => dbContext.TypeSymbol, SymbolEqualityComparer.Default)
                     .Select(group => group.First())
                     .ToImmutableArray();
+                var dbContexts = GenerationModeOptions.Select(allContexts, dbContext => dbContext.TypeSymbol, generationMode);
 
                 // One entry per configuration class: an entity can have several configurations (applied
                 // together, or in different contexts), and each needs its readonly counterpart.
@@ -97,7 +113,10 @@ public class ReadOnlyDbContextGenerator : IIncrementalGenerator
 
                 var aggregatedEntities = dbContexts.SelectMany(db => db.Entities).ToImmutableArray();
 
-                return new AggregatedInfo(dbContexts!, configs, aggregatedEntities, combined.Right, manifestFiles);
+                return new AggregatedInfo(dbContexts!, configs, aggregatedEntities, combined.Right, manifestFiles)
+                {
+                    ExcludesContexts = dbContexts.Length < allContexts.Length
+                };
             })
             .WithTrackingName("GenerationModel");
 

@@ -14,6 +14,11 @@ public static class CSharpSourceGeneratorVerifier<TSourceGenerator>
         public Test()
         {
             ReferenceAssemblies = ReferenceAssemblies.Net.Net90;
+
+            // Every run adds the [GenerateReadOnly] attribute.
+            TestState.GeneratedSources.Add((typeof(TSourceGenerator),
+                $"{ReadonlyDbContextGenerator.GenerationModeOptions.AttributeMetadataName}.g.cs",
+                ReadonlyDbContextGenerator.GenerationModeOptions.AttributeSource));
         }
 
         protected override CompilationOptions CreateCompilationOptions()

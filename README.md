@@ -12,7 +12,7 @@ See [CHANGELOG.md](https://github.com/ycherkes/ReadonlyDbContextGenerator/blob/m
 ## How It Works
 
 1. **DbContext Analysis**
-   - Identifies classes inheriting from `Microsoft.EntityFrameworkCore.DbContext`.
+   - Identifies classes inheriting from `Microsoft.EntityFrameworkCore.DbContext` (all of them, or only those marked with `[GenerateReadOnly]`, see [Choosing contexts](#choosing-contexts)).
    - Extracts the DbSet properties and their entity types.
 
 2. **Entity Processing**
@@ -39,13 +39,40 @@ See [CHANGELOG.md](https://github.com/ycherkes/ReadonlyDbContextGenerator/blob/m
    dotnet add package ReadonlyDbContextGenerator
    ```
 
-2. Build your project. The generator will create source files for the read-only components.
+2. Optionally, mark the contexts that need read-only counterparts (see [Choosing contexts](#choosing-contexts)):
 
-3. Access the generated read-only DbContext and entities:
+   ```csharp
+   [ReadonlyDbContextGenerator.GenerateReadOnly]
+   public class MyDbContext : DbContext { ... }
+   ```
+
+3. Build your project. The generator will create source files for the read-only components.
+
+4. Access the generated read-only DbContext and entities:
 
    ```csharp
    var readOnlyDbContext = new ReadOnlyMyDbContext();
    ```
+
+## Choosing contexts
+
+By default every class that inherits from `DbContext` gets a read-only counterpart. Once a context of the project is marked with `[ReadonlyDbContextGenerator.GenerateReadOnly]`, only marked contexts do, so test, migration and other contexts are left out. The generator adds the attribute to the project (internal and conditional, so nothing is compiled into your assembly). Configurations (`IEntityTypeConfiguration<T>`) are then generated only for entities of the generated contexts.
+
+The MSBuild property `ReadonlyDbContextGenerator_Mode` sets the rule:
+
+| Value | Generated contexts |
+|---|---|
+| `Auto` (default) | The marked contexts; every context when none is marked. |
+| `Attribute` | Only the marked contexts; none when none is marked. |
+| `All` | Every context; the attribute is ignored. |
+
+```xml
+<PropertyGroup>
+  <ReadonlyDbContextGenerator_Mode>Attribute</ReadonlyDbContextGenerator_Mode>
+</PropertyGroup>
+```
+
+The package makes the property visible to the generator. An unknown value is reported with warning `RDCTX011`, and `Auto` is used.
 
 ## Read-only contract
 
