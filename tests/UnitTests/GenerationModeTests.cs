@@ -187,6 +187,29 @@ public class GenerationModeTests
     }
 
     [Fact]
+    public void ManifestsOfLeftOutContextsAreNotReportedAsStale()
+    {
+        var manifest = """
+            {
+              "formatVersion": 1,
+              "context": "Shop.AuditContext",
+              "entityTypes": [ { "clrType": "Shop.AuditLog", "members": [
+                { "name": "Id", "kind": "property", "field": "<Id>k__BackingField", "clrType": "System.Int32" },
+                { "name": "Message", "kind": "property", "field": "<Message>k__BackingField", "clrType": "System.String" } ] } ]
+            }
+            """;
+        var unknown = manifest.Replace("Shop.AuditContext", "Shop.GoneContext");
+        var compilation = GeneratorHarness.CreateCompilation("Shop", GeneratorHarness.Parse(Entities), GeneratorHarness.Parse(Contexts(shopAttribute: Marked)));
+
+        var result = CreateDriver(mode: null)
+            .AddAdditionalTexts([new Text("C:/src/Shop.AuditContext.readonlymodel.json", manifest), new Text("C:/src/Shop.GoneContext.readonlymodel.json", unknown)])
+            .RunGenerators(compilation).GetRunResult().Results.Single();
+
+        var stale = Assert.Single(result.Diagnostics, d => d.Id == "RDCTX006");
+        Assert.Contains("'Shop.GoneContext' is not a DbContext of this project", stale.GetMessage());
+    }
+
+    [Fact]
     public void AttributeModeWithoutMarkedContextsGeneratesOnlyTheAttribute()
     {
         var result = Run(Contexts(), mode: "Attribute");
@@ -268,6 +291,13 @@ public class GenerationModeTests
             [new ReadonlyDbContextGenerator.ReadOnlyDbContextGenerator().AsSourceGenerator()],
             parseOptions: new CSharpParseOptions(LanguageVersion.Latest),
             optionsProvider: new OptionsProvider(mode == null ? [] : new() { ["build_property.ReadonlyDbContextGenerator_Mode"] = mode }));
+
+    private sealed class Text(string path, string text) : AdditionalText
+    {
+        public override string Path { get; } = path;
+        public override Microsoft.CodeAnalysis.Text.SourceText GetText(CancellationToken cancellationToken = default) =>
+            Microsoft.CodeAnalysis.Text.SourceText.From(text);
+    }
 
     private sealed class OptionsProvider(Dictionary<string, string> values) : AnalyzerConfigOptionsProvider
     {
