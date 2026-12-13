@@ -61,7 +61,7 @@ Generated entities keep the nullable reference type annotations of the originals
 
 | Limitation | What to do instead |
 |---|---|
-| Entities must be declared in the same project as the `DbContext`. A domain model in a separate assembly (for example a Clean Architecture `Domain` project) is skipped with `RDCTX001`. | Keep the entities that the readonly context needs in the project that references the generator. |
+| Entities must be declared in the same project as the `DbContext`. A domain model in a separate assembly (for example a Clean Architecture `Domain` project) is skipped with `RDCTX001`. | Keep the entities that the readonly context needs in the project that references the generator. Support for entities in another project is planned (stage 4 of [DDD_READINESS_PLAN.md](https://github.com/ycherkes/ReadonlyDbContextGenerator/blob/main/DDD_READINESS_PLAN.md)). |
 | `modelBuilder.ApplyConfigurationsFromAssembly(typeof(MyDbContext).Assembly)` also finds the generated `ReadOnly*Configuration` classes, which live in the same assembly, so the **original** context maps readonly entities and fails to build its model. | Apply configurations explicitly with `modelBuilder.ApplyConfiguration(new OrderConfiguration())`. The readonly context rewrites these calls to the generated `ReadOnly*Configuration` classes. A predicate passed to `ApplyConfigurationsFromAssembly` does not help: the readonly context copies the same call and would then apply the original configurations to its own model. |
 
 ## Domain-driven design models
