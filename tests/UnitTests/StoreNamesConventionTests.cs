@@ -177,6 +177,28 @@ namespace UnitTests
         public List<StoreLetter> Received { get; set; } = new();
     }
 
+    /// <summary>Eleven such relationships: the keys numbered 2 to 10 keep their relationships (Id10 sorts before Id2).</summary>
+    public sealed class StoreMemoNote
+    {
+        public int Id { get; set; }
+    }
+
+    public sealed class StoreEditor
+    {
+        public int Id { get; set; }
+        public List<StoreMemoNote> Box0 { get; set; } = new();
+        public List<StoreMemoNote> Box1 { get; set; } = new();
+        public List<StoreMemoNote> Box2 { get; set; } = new();
+        public List<StoreMemoNote> Box3 { get; set; } = new();
+        public List<StoreMemoNote> Box4 { get; set; } = new();
+        public List<StoreMemoNote> Box5 { get; set; } = new();
+        public List<StoreMemoNote> Box6 { get; set; } = new();
+        public List<StoreMemoNote> Box7 { get; set; } = new();
+        public List<StoreMemoNote> Box8 { get; set; } = new();
+        public List<StoreMemoNote> Box9 { get; set; } = new();
+        public List<StoreMemoNote> Box10 { get; set; } = new();
+    }
+
     /// <summary>A TPH hierarchy without a DbSet whose siblings have incompatible columns of one name.</summary>
     public abstract class StoreDocument
     {
@@ -239,6 +261,20 @@ namespace UnitTests
             {
                 author.HasMany(a => a.Sent).WithOne();
                 author.HasMany(a => a.Received).WithOne();
+            });
+            modelBuilder.Entity<StoreEditor>(editor =>
+            {
+                editor.HasMany(e => e.Box0).WithOne();
+                editor.HasMany(e => e.Box1).WithOne();
+                editor.HasMany(e => e.Box2).WithOne();
+                editor.HasMany(e => e.Box3).WithOne();
+                editor.HasMany(e => e.Box4).WithOne();
+                editor.HasMany(e => e.Box5).WithOne();
+                editor.HasMany(e => e.Box6).WithOne();
+                editor.HasMany(e => e.Box7).WithOne();
+                editor.HasMany(e => e.Box8).WithOne();
+                editor.HasMany(e => e.Box9).WithOne();
+                editor.HasMany(e => e.Box10).WithOne();
             });
             modelBuilder.Entity<StoreGift>().HasOne<StoreBook>().WithMany();
             modelBuilder.Entity<StoreReview>().HasOne<StoreBook>().WithMany();
@@ -307,7 +343,12 @@ namespace UnitTests
             Assert.Equal(3, expected.Count(column => column.StartsWith("StoreLetter.", StringComparison.Ordinal)));
             foreach (var navigation in new[] { "Sent", "Received" })
             {
-                Assert.Equal(ForeignKeyColumn(original.Model, navigation), ForeignKeyColumn(readOnly.Model, navigation));
+                Assert.Equal(ForeignKeyColumn(original.Model, "StoreAuthor", navigation), ForeignKeyColumn(readOnly.Model, "StoreAuthor", navigation));
+            }
+            Assert.Contains("StoreMemoNote.StoreEditorId10", expected);
+            for (var box = 0; box < 11; box++)
+            {
+                Assert.Equal(ForeignKeyColumn(original.Model, "StoreEditor", "Box" + box), ForeignKeyColumn(readOnly.Model, "StoreEditor", "Box" + box));
             }
             Assert.Contains("StoreInvoice.StoreVendorId", expected);
             Assert.Equal(expected, Describe(readOnly.Model));
@@ -456,8 +497,8 @@ namespace UnitTests
             Assert.Contains("HasValue(typeof(ReadOnlyCardPayment), \"card\")", result.GeneratedSource("App_ReadOnlyPaymentConfiguration.g.cs"));
         }
 
-        private static string? ForeignKeyColumn(IModel model, string navigation) =>
-            model.GetEntityTypes().Single(entityType => entityType.ClrType.Name.EndsWith("StoreAuthor", StringComparison.Ordinal))
+        private static string? ForeignKeyColumn(IModel model, string principal, string navigation) =>
+            model.GetEntityTypes().Single(entityType => entityType.ClrType.Name.EndsWith(principal, StringComparison.Ordinal))
                 .FindNavigation(navigation)!.ForeignKey.Properties[0].GetColumnName();
 
         private static List<string> Describe(IModel model)
