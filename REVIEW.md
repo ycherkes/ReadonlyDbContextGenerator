@@ -1,6 +1,6 @@
 # Review: ReadonlyDbContextGenerator
 
-Status as of **v0.4.0** (2026-12-11). This document replaces the earlier review notes and is the single list of known findings. Plans that implement them:
+Status as of **v0.5.0** (2026-12-11). This document replaces the earlier review notes and is the single list of known findings. Plans that implement them:
 
 - [DDD_READINESS_PLAN.md](DDD_READINESS_PLAN.md): staged fixes for rich domain models.
 - [READONLY_QUERY_MODEL_IMPROVEMENTS.md](READONLY_QUERY_MODEL_IMPROVEMENTS.md): longer-term design of the readonly query model (EF model parity, member classification, configurations owned by their context).
@@ -18,7 +18,7 @@ Status as of **v0.4.0** (2026-12-11). This document replaces the earlier review 
 | Codex review of PR #28 | 2026-12-01 | v0.3.0 (unreleased) | Three passes over DDD stage 2. First pass: 14 findings (11 build-breaking edge cases, 3 silent behaviour changes). Second pass: 6 more and one performance issue; one claim was not reproducible. Third pass: 2 more (moderate likelihood in real code), the rest reported clean. All reproduced findings fixed before release |
 | Codex review of PR #27 | 2026-12-01 | v0.2.9 (unreleased) | Two passes over the v0.2.9 changes. First pass: 4 build-breaking edge cases and 1 test-design issue. Second pass: 4 more cases, 3 of them introduced by the first-pass fixes. All reproduced; all fixed before release except R6 |
 
-Every open finding below was re-checked against the v0.4.0 code. **Verified** means a test reproduces it; *code* means it was established by reading the code.
+Every open finding below was re-checked against the v0.5.0 code. **Verified** means a test reproduces it; *code* means it was established by reading the code.
 
 ## 1. Assessment
 
@@ -36,7 +36,7 @@ Every open finding below was re-checked against the v0.4.0 code. **Verified** me
 **Main risks.**
 
 1. **Silent mismatch between the readonly EF model and the real schema.** It shows up only at runtime, against a real database.
-2. **Some DDD mappings do not map yet.** Rich entities compile and read correctly since v0.3.0 (27 of 31 DDD scenarios pass, including the domain in a separate assembly since v0.4.0); what remains is EF semantics: TPH derived types and conventional names of child entities (A1, A3).
+2. **Some DDD mappings do not map yet.** Rich entities compile and read correctly since v0.3.0 (35 of 36 DDD scenarios pass, including the domain in a separate assembly since v0.4.0 and conventional store names since v0.5.0); the remaining scenario is the documented `ApplyConfigurationsFromAssembly` limitation.
 
 ## 2. Open findings
 
@@ -46,8 +46,6 @@ Priority: **P0** gives a wrong EF model or broken build for common code. **P1** 
 
 | ID | P | Finding | Evidence | Planned in |
 |---|---|---|---|---|
-| A1 | P0 | Renaming `X` to `ReadOnlyX` changes names that EF derives from the CLR type name: the table of an entity without a `DbSet` (`ReadOnlyOrderLine` → "no such table"), implicit many-to-many join tables, default TPH discriminator values, shadow FK names of relationships without a navigation. | Verified (DDD #05, #22; improvements assessment probe) | DDD 3.3 |
-| A3 | P1 | TPH derived types referenced only from configuration (`HasValue<CardPayment>`) are not generated, and the readonly model fails to build. | Verified (DDD #14) | DDD 3.2 |
 | A5 | P2 | Every `IEntityTypeConfiguration<T>` in the project is generated, whether or not a context uses it. This adds noise and moves the computed common namespace. | *code* | Query model §7 |
 
 **Correction kept from the review of the design review.** Entity discovery must keep following navigations, as EF itself does (`DbSet<Blog>` brings in `Post` through `Blog.Posts`). Explicit EF signals such as `Entity<T>`, `HasValue<T>`, `[NotMapped]` and `Ignore` refine the result; they do not replace navigation discovery.
@@ -142,6 +140,8 @@ This limitation is described in the README. Entities in another assembly were li
 | Namespace-scoped usings copied in v0.2.9 took precedence over types of the entity's own namespace, silently changing a property type (R6). Conflicting types now get an alias; generic types cannot be aliased. | v0.3.0 |
 | Any reference type with source was treated as an entity: strongly typed ids declared as classes and smart enums got readonly twins that their value converters and static factories no longer matched. Converted types now keep their original type (A2). | v0.4.0 |
 | Entities declared in another assembly were skipped with `RDCTX001`. Their readonly counterparts are now built from metadata, readonly types are `partial` for hand-written members (X1). | v0.4.0 |
+| Renaming `X` to `ReadOnlyX` changed store names that EF derives from type names: tables of entities without a `DbSet`, join tables, default discriminators, shadow FKs, TPH column clash prefixes. A generated convention restores them (A1). | v0.5.0 |
+| TPH derived types referenced only from configuration (`HasValue<CardPayment>`) were not generated. Entity types named by Fluent API calls in contexts and configurations are now generated (A3). | v0.5.0 |
 | Nested entity types with the same name in one namespace (`Sales.Item`, `Billing.Item`) got the same generated name, and generation failed with a duplicate source file name. The collision suffix now includes containing types (`ReadOnlyItem_Sample_Sales`); names that still coincide are numbered. | v0.2.9 |
 
 The improvements assessment recommended `#nullable enable` in every file. v0.2.9 emits `#nullable enable annotations`, and only where the original code has annotations enabled. The metadata EF needs is kept, without adding warnings to generated code.
@@ -150,9 +150,8 @@ The improvements assessment recommended `#nullable enable` in every file. v0.2.9
 
 | # | Items | Why | Breaking |
 |---|---|---|---|
-| 1 | A3, A1 (DDD stage 3.2, 3.3) | Runtime failures against a real schema | No |
-| 2 | X2 (DDD 4.3) | Exact member classification from the EF model, also for stage 3 | No |
-| 3 | A5 | Noisy configurations | No |
-| 4 | I1 | IDE performance | No |
-| 5 | R3, C1, C2 | Predictable API, stronger contract | Yes: release as 1.0 |
-| 6 | R5, H1–H6 | Rare import ambiguity; maintainability and release quality | No |
+| 1 | X2 (DDD 4.3) | Exact member classification from the EF model | No |
+| 2 | A5 | Noisy configurations | No |
+| 3 | I1 | IDE performance | No |
+| 4 | R3, C1, C2 | Predictable API, stronger contract | Yes: release as 1.0 |
+| 5 | R5, H1–H6 | Rare import ambiguity; maintainability and release quality | No |

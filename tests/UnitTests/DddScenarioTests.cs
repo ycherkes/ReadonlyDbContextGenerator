@@ -87,10 +87,7 @@ public class DddScenarioTests(ITestOutputHelper output)
 
     private static readonly Dictionary<string, KnownIssue> KnownIssues = new()
     {
-        ["05_EncapsulatedCollection_BackingField_NoDbSetForChild"] = new("3.3: convention table name of a child entity without DbSet", "read side query", "no such table: ReadOnlyOrderLine"),
-        ["14_TphInheritance_DerivedTypesWithoutDbSet"] = new("3.2, 3.3: derived types are not discovered; discriminator values", "readonly EF model build", "doesn't derive from 'ReadOnlyPayment'"),
         ["16_ApplyConfigurationsFromAssembly"] = new("won't fix: documented limitation (README)", "write side (original context) setup", "Cannot use table 'orders' for entity type 'ReadOnlyOrder'"),
-        ["22_EncapsulatedCollection_IReadOnlyList_ConventionTableName"] = new("3.3: convention table name of a child entity without DbSet", "read side query", "no such table: ReadOnlyOrderLine"),
     };
 
     private sealed record Scenario(string Domain, string Probe, string? SeparateDomainAssembly = null);
@@ -215,7 +212,8 @@ public class DddScenarioTests(ITestOutputHelper output)
                 {
                     report.Notes.Add("ORIGINAL model polluted with: " + string.Join(", ", originalTypes.Where(t => t.StartsWith("ReadOnly", StringComparison.Ordinal))));
                 }
-                var roForeign = roModel.GetEntityTypes().Select(t => t.ClrType.Name).Where(t => !t.StartsWith("ReadOnly", StringComparison.Ordinal)).ToArray();
+                // Shared-type entities (implicit many-to-many join entities) are Dictionary<string, object> in both models.
+                var roForeign = roModel.GetEntityTypes().Where(t => !t.HasSharedClrType).Select(t => t.ClrType.Name).Where(t => !t.StartsWith("ReadOnly", StringComparison.Ordinal)).ToArray();
                 if (roForeign.Length > 0)
                 {
                     report.Notes.Add("READONLY model contains mutable types: " + string.Join(", ", roForeign));
@@ -1435,6 +1433,201 @@ public class DddScenarioTests(ITestOutputHelper output)
                     public string Number { get; private set; } = "";
                     public static Order Place(string number) { var o = new Order { Number = number }; o.AddDomainEvent(new OrderPlaced(number)); return o; }
                 }
+            }
+            """),
+
+        ["31_Tph_ConventionDiscriminators_EntityOnlyInFluentApi"] = new(
+            """
+            namespace Shop.Domain
+            {
+                public abstract class Payment { public int Id { get; private set; } public decimal Amount { get; protected set; } }
+                public sealed class CardPayment : Payment { private CardPayment() { } public CardPayment(decimal amount, string last4) { Amount = amount; Last4 = last4; } public string Last4 { get; private set; } = ""; }
+                public sealed class CashPayment : Payment { private CashPayment() { } public CashPayment(decimal amount) { Amount = amount; } }
+            }
+            namespace Shop.Infrastructure
+            {
+                public sealed class CashPaymentConfiguration : IEntityTypeConfiguration<CashPayment>
+                {
+                    public void Configure(EntityTypeBuilder<CashPayment> builder) => builder.HasBaseType<Payment>();
+                }
+                public class ShopContext : DbContext
+                {
+                    protected override void OnConfiguring(DbContextOptionsBuilder ob) => ob.UseSqlite(Db.Connection);
+                    public DbSet<Payment> Payments { get; set; } = null!;
+                    protected override void OnModelCreating(ModelBuilder b)
+                    {
+                        b.Entity<CardPayment>();
+                        b.ApplyConfiguration(new CashPaymentConfiguration());
+                    }
+                }
+            }
+            """,
+            $$"""
+            public static class Probe
+            {
+            {{StdProbeFactories}}
+                public static void Seed(DbContext db) { db.Add(new CardPayment(10m, "4242")); db.Add(new CashPayment(5m)); db.SaveChanges(); }
+                public static string Read(DbContext db) => string.Join(",", ((ReadOnlyShopContext)db).Payments.AsEnumerable().OrderBy(p => p.Amount).Select(p => p.GetType().Name));
+                public const string Expected = "ReadOnlyCashPayment,ReadOnlyCardPayment";
+            }
+            """),
+
+        ["32_ShadowForeignKey_ReferenceWithoutNavigation"] = new(
+            """
+            namespace Shop.Domain
+            {
+                public class Customer { private Customer() { } public Customer(string name) { Name = name; } public int Id { get; private set; } public string Name { get; private set; } = ""; }
+                public class Order { private Order() { } public Order(string number) { Number = number; } public int Id { get; private set; } public string Number { get; private set; } = ""; }
+            }
+            namespace Shop.Infrastructure
+            {
+                public class ShopContext : DbContext
+                {
+                    protected override void OnConfiguring(DbContextOptionsBuilder ob) => ob.UseSqlite(Db.Connection);
+                    public DbSet<Customer> Customers { get; set; } = null!;
+                    public DbSet<Order> Orders { get; set; } = null!;
+                    protected override void OnModelCreating(ModelBuilder b) => b.Entity<Order>().HasOne<Customer>().WithMany().IsRequired();
+                }
+            }
+            """,
+            $$"""
+            public static class Probe
+            {
+            {{StdProbeFactories}}
+                public static void Seed(DbContext db)
+                {
+                    var c = new Customer("Ann"); db.Add(c); db.SaveChanges();
+                    var o = new Order("A-1"); db.Add(o); db.Entry(o).Property("CustomerId").CurrentValue = c.Id; db.SaveChanges();
+                }
+                public static string Read(DbContext db) => string.Join(",", ((ReadOnlyShopContext)db).Orders.AsEnumerable().Select(o => o.Number));
+                public const string Expected = "A-1";
+            }
+            """),
+
+        ["33_ManyToMany_ImplicitJoinTable"] = new(
+            """
+            namespace Shop.Domain
+            {
+                public class Post
+                {
+                    private readonly List<Tag> _tags = new();
+                    private Post() { }
+                    public Post(string title) { Title = title; }
+                    public int Id { get; private set; }
+                    public string Title { get; private set; } = "";
+                    public IReadOnlyCollection<Tag> Tags => _tags;
+                    public void Tag(Tag tag) => _tags.Add(tag);
+                }
+                public class Tag
+                {
+                    private Tag() { }
+                    public Tag(string name) { Name = name; }
+                    public int Id { get; private set; }
+                    public string Name { get; private set; } = "";
+                    public List<Post> Posts { get; private set; } = new();
+                }
+            }
+            namespace Shop.Infrastructure
+            {
+                public class ShopContext : DbContext
+                {
+                    protected override void OnConfiguring(DbContextOptionsBuilder ob) => ob.UseSqlite(Db.Connection);
+                    public DbSet<Post> Posts { get; set; } = null!;
+                    public DbSet<Tag> Tags { get; set; } = null!;
+                    protected override void OnModelCreating(ModelBuilder b) => b.Entity<Post>().HasMany(p => p.Tags).WithMany(t => t.Posts);
+                }
+            }
+            """,
+            $$"""
+            public static class Probe
+            {
+            {{StdProbeFactories}}
+                public static void Seed(DbContext db) { var p = new Post("Hello"); p.Tag(new Tag("ddd")); p.Tag(new Tag("ef")); db.Add(p); db.SaveChanges(); }
+                public static string Read(DbContext db) => string.Join(",", ((ReadOnlyShopContext)db).Posts.Include(p => p.Tags).AsEnumerable().SelectMany(p => p.Tags.Select(t => p.Title + ":" + t.Name)).OrderBy(x => x));
+                public const string Expected = "Hello:ddd,Hello:ef";
+            }
+            """),
+
+        ["34_OwnsMany_ConventionTable_UserConfigureConventions"] = new(
+            """
+            namespace Shop.Domain
+            {
+                public sealed class OrderLine
+                {
+                    private OrderLine() { }
+                    public OrderLine(string sku, decimal price) { Sku = sku; Price = price; }
+                    public string Sku { get; private set; } = "";
+                    public decimal Price { get; private set; }
+                }
+                public class Order
+                {
+                    private readonly List<OrderLine> _lines = new();
+                    private Order() { }
+                    public Order(string number) { Number = number; }
+                    public int Id { get; private set; }
+                    public string Number { get; private set; } = "";
+                    public IReadOnlyCollection<OrderLine> Lines => _lines;
+                    public void AddLine(string sku, decimal price) => _lines.Add(new OrderLine(sku, price));
+                }
+            }
+            namespace Shop.Infrastructure
+            {
+                public class ShopContext : DbContext
+                {
+                    protected override void OnConfiguring(DbContextOptionsBuilder ob) => ob.UseSqlite(Db.Connection);
+                    public DbSet<Order> Orders { get; set; } = null!;
+                    protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder) =>
+                        configurationBuilder.Properties<decimal>().HavePrecision(18, 2);
+                    protected override void OnModelCreating(ModelBuilder b) => b.Entity<Order>().OwnsMany(o => o.Lines, l => { l.Property<int>("Id"); l.HasKey("Id"); });
+                }
+            }
+            """,
+            $$"""
+            public static class Probe
+            {
+            {{StdProbeFactories}}
+                public static void Seed(DbContext db) { var o = new Order("A-1"); o.AddLine("X", 1.5m); o.AddLine("Y", 2m); db.Add(o); db.SaveChanges(); }
+                public static string Read(DbContext db) => string.Join(",", ((ReadOnlyShopContext)db).Orders.AsEnumerable().SelectMany(o => o.Lines).OrderBy(l => l.Sku).Select(l => l.Sku + "=" + l.Price));
+                public const string Expected = "X=1.5,Y=2.0";
+            }
+            """),
+
+        ["35_Tph_SiblingColumnClash_ChildWithoutDbSet"] = new(
+            """
+            namespace Shop.Domain
+            {
+                public abstract class Document { public int Id { get; private set; } public string Title { get; protected set; } = ""; }
+                public sealed class Invoice : Document { private Invoice() { } public Invoice(string title, decimal code) { Title = title; Code = code; } public decimal Code { get; private set; } }
+                public sealed class Receipt : Document { private Receipt() { } public Receipt(string title, string code) { Title = title; Code = code; } public string Code { get; private set; } = ""; }
+                public class Attachment { private Attachment() { } public Attachment(string name) { Name = name; } public int Id { get; private set; } public string Name { get; private set; } = ""; }
+            }
+            namespace Shop.Infrastructure
+            {
+                public class ShopContext : DbContext
+                {
+                    protected override void OnConfiguring(DbContextOptionsBuilder ob) => ob.UseSqlite(Db.Connection);
+                    public DbSet<Document> Documents { get; set; } = null!;
+                    protected override void OnModelCreating(ModelBuilder b)
+                    {
+                        b.Entity<Invoice>().Property(i => i.Code).HasColumnType("TEXT");
+                        b.Entity<Receipt>().Property(r => r.Code).HasMaxLength(10);
+                        b.Entity<Document>().HasMany<Attachment>().WithOne();
+                    }
+                }
+            }
+            """,
+            $$"""
+            public static class Probe
+            {
+            {{StdProbeFactories}}
+                public static void Seed(DbContext db) { db.Add(new Invoice("I", 1.5m)); db.Add(new Receipt("R", "r-1")); db.Add(new Attachment("a.pdf")); db.SaveChanges(); }
+                public static string Read(DbContext db)
+                {
+                    var ro = (ReadOnlyShopContext)db;
+                    var docs = ro.Documents.AsEnumerable().OrderBy(d => d.Title).Select(d => d switch { ReadOnlyInvoice i => "I" + i.Code, ReadOnlyReceipt r => "R" + r.Code, _ => "?" });
+                    return string.Join(",", docs) + "|" + string.Join(",", ro.Set<ReadOnlyAttachment>().Select(a => a.Name));
+                }
+                public const string Expected = "I1.5,Rr-1|a.pdf";
             }
             """),
 

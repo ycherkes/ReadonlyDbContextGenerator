@@ -52,6 +52,14 @@ internal static class DiagnosticDescriptors
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor StoreNamesNotRestored = new(
+        id: "RDCTX005",
+        title: "Conventional store names of readonly entities are not restored",
+        messageFormat: "'{0}' uses an EF Core version without ModelConfigurationBuilder.Conventions (EF Core 7 or later), so store names that EF Core derives from type names (tables of entities without a DbSet, default discriminator values, shadow foreign keys) are derived from the readonly type names. Configure these names explicitly ({1}).",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public static readonly DiagnosticDescriptor SkippedExternalDbSet = new(
         id: "RDCTX001",
         title: "Readonly DbContext skipping external DbSet",

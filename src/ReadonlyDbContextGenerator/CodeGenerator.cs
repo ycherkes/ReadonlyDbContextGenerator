@@ -19,7 +19,6 @@ internal static class CodeGenerator
 
     internal static void GenerateReadOnlyCode(SourceProductionContext context, AggregatedInfo info)
     {
-        var commonNamespace = GetCommonRootNamespace(info);
         // Entities, contexts and configurations all end up in the same generated namespace, so they get
         // their names from one map: types with the same short name in different namespaces get distinct
         // names (ReadOnlyX_Ns_Sub) instead of colliding. Registering configuration classes also makes
@@ -30,6 +29,25 @@ internal static class CodeGenerator
             .Concat(info.Configurations.Select(config => (SyntaxNode)config.SyntaxNode))
             .ToList();
         var classifier = EntityClassifier.Create(info.Entities, contextAndConfigurationSyntax, info.Compilation);
+
+        // Entity types that only the Fluent API names (derived TPH types in HasValue<T>, HasOne<T>().WithMany()
+        // targets, ...) are entities too, even without a DbSet or a navigation pointing at them.
+        var configuredEntities = classifier.FindConfiguredEntityTypes(contextAndConfigurationSyntax, info.Compilation)
+            .Where(type => !info.Entities.Any(entity => SymbolEqualityComparer.Default.Equals(entity.Type.OriginalDefinition, type)))
+            .Select(type => new EntityInfo
+            {
+                Type = type,
+                NavigationProperties = type.GetMembers().OfType<IPropertySymbol>().Where(SymbolHelper.IsNavigationProperty).ToList(),
+                SyntaxNode = SyntaxHelper.FindEntityClassOrInterface(type)
+            })
+            .ToList();
+        if (configuredEntities.Count > 0)
+        {
+            info = new AggregatedInfo(info.DbContexts, info.Configurations, info.Entities.AddRange(configuredEntities), info.Compilation);
+            classifier = EntityClassifier.Create(info.Entities, contextAndConfigurationSyntax, info.Compilation);
+        }
+
+        var commonNamespace = GetCommonRootNamespace(info);
         var entityTypes = GetEntityTypes(info.Entities, classifier).ToList();
         var generatedTypeNames = CreateGeneratedTypeNames(entityTypes
             .Concat(info.DbContexts.Select(dbContext => (ITypeSymbol)dbContext.TypeSymbol))
@@ -97,20 +115,43 @@ internal static class CodeGenerator
             });
         }
 
+        // Store names that EF Core derives from type names are restored by a convention in every readonly context.
+        var nonEntityTypes = new HashSet<ITypeSymbol>(
+            info.DbContexts.Select(dbContext => (ITypeSymbol)dbContext.TypeSymbol.OriginalDefinition)
+                .Concat(info.Configurations.Where(config => config.ConfigType != null).Select(config => (ITypeSymbol)config.ConfigType.OriginalDefinition)),
+            SymbolEqualityComparer.Default);
+        var generatedEntityTypes = generatedTypeNames.Keys.Where(type => !nonEntityTypes.Contains(type)).ToList();
+        var storeNames = StoreNamesConventionEmitter.Create(info.Compilation, generatedEntityTypes, generatedTypeNames);
+        if (!StoreNamesConventionEmitter.IsSupported(info.Compilation))
+        {
+            var dbSetTypes = new HashSet<ITypeSymbol>(
+                info.Entities.Where(entity => !string.IsNullOrEmpty(entity.DbSetProperty)).Select(entity => entity.Type.OriginalDefinition),
+                SymbolEqualityComparer.Default);
+            if (generatedEntityTypes.Any(type => !dbSetTypes.Contains(type)))
+            {
+                foreach (var dbContext in info.DbContexts)
+                {
+                    context.ReportDiagnostic(Diagnostic.Create(DiagnosticDescriptors.StoreNamesNotRestored, dbContext.SyntaxNode.Identifier.GetLocation(),
+                        dbContext.TypeSymbol.Name, "ToTable, HasValue, HasForeignKey"));
+                }
+            }
+        }
+
         foreach (var dbContext in info.DbContexts)
         {
             output.TryAdd($"context '{dbContext.TypeSymbol.ToDisplayString()}'", dbContext.SyntaxNode.Identifier.GetLocation(),
-                () => GenerateDbContextSources(dbContext, info, commonNamespace, generatedTypeNames));
+                () => GenerateDbContextSources(dbContext, info, commonNamespace, generatedTypeNames, storeNames));
         }
     }
 
     private static IEnumerable<(string HintName, string Source)> GenerateDbContextSources(DbContextInfo dbContext, AggregatedInfo info,
-        string commonNamespace, Dictionary<ITypeSymbol, string> generatedTypeNames)
+        string commonNamespace, Dictionary<ITypeSymbol, string> generatedTypeNames, StoreNamesConventionEmitter storeNames)
     {
         var readonlyDbContextName = GetReadonlyTypeName(dbContext.TypeSymbol, generatedTypeNames);
         var queryableSets = GetQueryableSets(dbContext, generatedTypeNames);
+        var registerConvention = storeNames != null;
 
-        var readOnlyDbContextCode = ModifyDbContextSyntax(dbContext, dbContext.SyntaxNode!, info.Compilation, commonNamespace, generatedTypeNames, queryableSets);
+        var readOnlyDbContextCode = ModifyDbContextSyntax(dbContext, dbContext.SyntaxNode!, info.Compilation, commonNamespace, generatedTypeNames, queryableSets, registerConvention);
         var sources = new List<(string, string)>
         {
             ($"{readonlyDbContextName}.g.cs", readOnlyDbContextCode.NormalizeWhitespace(eol: Environment.NewLine).ToFullString())
@@ -121,8 +162,14 @@ internal static class CodeGenerator
         var otherDeclarations = GetOtherPartialDeclarations(dbContext.TypeSymbol, dbContext.SyntaxNode!);
         for (var i = 0; i < otherDeclarations.Count; i++)
         {
-            var partCode = GenerateDbContextPartSyntax(dbContext, otherDeclarations[i], info.Compilation, commonNamespace, generatedTypeNames);
+            var partCode = GenerateDbContextPartSyntax(dbContext, otherDeclarations[i], info.Compilation, commonNamespace, generatedTypeNames, registerConvention);
             sources.Add(($"{readonlyDbContextName}.{i + 1}.g.cs", partCode.NormalizeWhitespace(eol: Environment.NewLine).ToFullString()));
+        }
+
+        if (storeNames != null)
+        {
+            var dbSetNames = dbContext.Entities.Where(entity => !string.IsNullOrEmpty(entity.DbSetProperty)).Select(entity => entity.DbSetProperty);
+            sources.Add(($"{readonlyDbContextName}.StoreNames.g.cs", storeNames.Emit(commonNamespace, readonlyDbContextName, dbContext.TypeSymbol, dbSetNames)));
         }
 
         var readOnlyInterfaceCode = GenerateReadOnlyDbContextInterface(readonlyDbContextName, dbContext, info.Compilation, commonNamespace, queryableSets);
@@ -1597,7 +1644,7 @@ internal static class CodeGenerator
     private static CompilationUnitSyntax ModifyDbContextSyntax(DbContextInfo dbContext,
         ClassDeclarationSyntax dbContextSyntax, Compilation compilation, string commonNamespace,
         IReadOnlyDictionary<ITypeSymbol, string> types,
-        IReadOnlyList<QueryableSet> queryableSets)
+        IReadOnlyList<QueryableSet> queryableSets, bool registerConvention)
     {
         // Add the IReadOnlyDbContext interface to the BaseList
         var baseList = dbContextSyntax.BaseList ?? SyntaxFactory.BaseList();
@@ -1611,7 +1658,7 @@ internal static class CodeGenerator
 
         var newDbContextSyntax = (ClassDeclarationSyntax)typeReferenceRewriter.Visit(dbContextSyntax);
 
-        var withoutSaveMethods = GetCopiedContextMembers(dbContext, newDbContextSyntax);
+        var withoutSaveMethods = GetCopiedContextMembers(dbContext, newDbContextSyntax, registerConvention);
 
         var newMethods = ReadonlyDbContextMethods;
 
@@ -1655,7 +1702,7 @@ internal static class CodeGenerator
     /// </summary>
     private static CompilationUnitSyntax GenerateDbContextPartSyntax(DbContextInfo dbContext,
         ClassDeclarationSyntax declaration, Compilation compilation, string commonNamespace,
-        IReadOnlyDictionary<ITypeSymbol, string> types)
+        IReadOnlyDictionary<ITypeSymbol, string> types, bool registerConvention)
     {
         var semanticModel = compilation.GetSemanticModel(declaration.SyntaxTree);
         var rewriter = new TypeReferenceRewriter(types, semanticModel);
@@ -1663,7 +1710,7 @@ internal static class CodeGenerator
 
         var part = AddPartialKeyword(rewritten)
             .WithIdentifier(SyntaxFactory.Identifier(GetReadonlyTypeName(dbContext.TypeSymbol, types)))
-            .WithMembers(SyntaxFactory.List(GetCopiedContextMembers(dbContext, rewritten)));
+            .WithMembers(SyntaxFactory.List(GetCopiedContextMembers(dbContext, rewritten, registerConvention)));
 
         var namespaceDeclaration = CreateGeneratedNamespace(commonNamespace, GetNamespaceScopedUsingLevels(declaration, semanticModel), part);
 
@@ -1900,14 +1947,16 @@ internal static class CodeGenerator
     /// <summary>
     /// Members of an original context declaration that are copied to the readonly context:
     /// everything except the SaveChanges overloads (replaced by throwing ones) and DbSets of external entities.
+    /// A copied <c>ConfigureConventions</c> override registers the store names convention (<see cref="StoreNamesConventionEmitter"/>).
     /// </summary>
-    private static IEnumerable<MemberDeclarationSyntax> GetCopiedContextMembers(DbContextInfo dbContext, ClassDeclarationSyntax declaration)
+    private static IEnumerable<MemberDeclarationSyntax> GetCopiedContextMembers(DbContextInfo dbContext, ClassDeclarationSyntax declaration, bool registerConvention)
     {
         var externalDbSetNames = new HashSet<string>(dbContext.ExternalEntities.Select(e => e.DbSetProperty), StringComparer.Ordinal);
 
         return declaration.Members
             .Where(member => member is not MethodDeclarationSyntax { Identifier.Text: "SaveChanges" or "SaveChangesAsync" })
-            .Where(member => member is not PropertyDeclarationSyntax prop || !externalDbSetNames.Contains(prop.Identifier.ValueText));
+            .Where(member => member is not PropertyDeclarationSyntax prop || !externalDbSetNames.Contains(prop.Identifier.ValueText))
+            .Select(member => registerConvention ? StoreNamesConventionEmitter.WithRegistration(member) : member);
     }
 
     private static IReadOnlyList<ClassDeclarationSyntax> GetOtherPartialDeclarations(INamedTypeSymbol typeSymbol, ClassDeclarationSyntax primaryDeclaration)
