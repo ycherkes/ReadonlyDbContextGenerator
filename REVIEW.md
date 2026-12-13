@@ -1,6 +1,6 @@
 # Review: ReadonlyDbContextGenerator
 
-Status as of **v0.5.0** (2026-12-11). This document replaces the earlier review notes and is the single list of known findings. Plans that implement them:
+Status as of **v0.6.0** (2026-12-11). This document replaces the earlier review notes and is the single list of known findings. Plans that implement them:
 
 - [DDD_READINESS_PLAN.md](DDD_READINESS_PLAN.md): staged fixes for rich domain models.
 - [READONLY_QUERY_MODEL_IMPROVEMENTS.md](READONLY_QUERY_MODEL_IMPROVEMENTS.md): longer-term design of the readonly query model (EF model parity, member classification, configurations owned by their context).
@@ -18,7 +18,7 @@ Status as of **v0.5.0** (2026-12-11). This document replaces the earlier review 
 | Codex review of PR #28 | 2026-12-01 | v0.3.0 (unreleased) | Three passes over DDD stage 2. First pass: 14 findings (11 build-breaking edge cases, 3 silent behaviour changes). Second pass: 6 more and one performance issue; one claim was not reproducible. Third pass: 2 more (moderate likelihood in real code), the rest reported clean. All reproduced findings fixed before release |
 | Codex review of PR #27 | 2026-12-01 | v0.2.9 (unreleased) | Two passes over the v0.2.9 changes. First pass: 4 build-breaking edge cases and 1 test-design issue. Second pass: 4 more cases, 3 of them introduced by the first-pass fixes. All reproduced; all fixed before release except R6 |
 
-Every open finding below was re-checked against the v0.5.0 code. **Verified** means a test reproduces it; *code* means it was established by reading the code.
+Every open finding below was re-checked against the v0.6.0 code. **Verified** means a test reproduces it; *code* means it was established by reading the code.
 
 ## 1. Assessment
 
@@ -67,7 +67,7 @@ Priority: **P0** gives a wrong EF model or broken build for common code. **P1** 
 
 | ID | P | Finding | Evidence | Planned in |
 |---|---|---|---|---|
-| X2 | P2 | Readonly counterparts of entities from other assemblies are built from metadata, so they carry data but no behaviour: computed properties referenced by readonly code throw (RDCTX004) unless declared by hand in a partial readonly type, and value-object equality becomes reference equality. Members are classified by heuristics (auto-property backing fields, EF naming of backing fields), not by the EF model. | *code* | DDD 4.3: optional EF model manifest written at design time |
+| X2 | P2 | Readonly counterparts of entities from other assemblies are built from metadata, so they carry data but no behaviour: computed properties referenced by readonly code throw (RDCTX004) unless declared by hand in a partial readonly type, and value-object equality becomes reference equality. Member classification is exact with the optional EF model manifest (v0.6.0) and inferred from names without it. | *code* | Won't fix: method bodies are IL only (README) |
 
 ### 2.5 Incrementality
 
@@ -142,6 +142,7 @@ This limitation is described in the README. Entities in another assembly were li
 | Entities declared in another assembly were skipped with `RDCTX001`. Their readonly counterparts are now built from metadata, readonly types are `partial` for hand-written members (X1). | v0.4.0 |
 | Renaming `X` to `ReadOnlyX` changed store names that EF derives from type names: tables of entities without a `DbSet`, join tables, default discriminators, shadow FKs, TPH column clash prefixes. A generated convention restores them (A1). | v0.5.0 |
 | TPH derived types referenced only from configuration (`HasValue<CardPayment>`) were not generated. Entity types named by Fluent API calls in contexts and configurations are now generated (A3). | v0.5.0 |
+| Members of entities from other assemblies were classified only by naming conventions. The optional EF model manifest (`ReadonlyDbContextGenerator.Design`) gives the generator the real mapping: fields, converted types, entity types (X2, classification part). | v0.6.0 |
 | Nested entity types with the same name in one namespace (`Sales.Item`, `Billing.Item`) got the same generated name, and generation failed with a duplicate source file name. The collision suffix now includes containing types (`ReadOnlyItem_Sample_Sales`); names that still coincide are numbered. | v0.2.9 |
 
 The improvements assessment recommended `#nullable enable` in every file. v0.2.9 emits `#nullable enable annotations`, and only where the original code has annotations enabled. The metadata EF needs is kept, without adding warnings to generated code.
@@ -150,8 +151,7 @@ The improvements assessment recommended `#nullable enable` in every file. v0.2.9
 
 | # | Items | Why | Breaking |
 |---|---|---|---|
-| 1 | X2 (DDD 4.3) | Exact member classification from the EF model | No |
-| 2 | A5 | Noisy configurations | No |
-| 3 | I1 | IDE performance | No |
-| 4 | R3, C1, C2 | Predictable API, stronger contract | Yes: release as 1.0 |
-| 5 | R5, H1–H6 | Rare import ambiguity; maintainability and release quality | No |
+| 1 | A5 | Noisy configurations | No |
+| 2 | I1 | IDE performance | No |
+| 3 | R3, C1, C2 | Predictable API, stronger contract | Yes: release as 1.0 |
+| 4 | R5, H1–H6 | Rare import ambiguity; maintainability and release quality | No |

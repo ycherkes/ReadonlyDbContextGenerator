@@ -52,6 +52,30 @@ internal static class DiagnosticDescriptors
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor StaleModelManifest = new(
+        id: "RDCTX006",
+        title: "EF model manifest is out of date",
+        messageFormat: "The EF model manifest '{0}' is out of date: {1}. It is not used. Regenerate it with 'dotnet ef migrations add' (or ReadonlyModelManifest.Write), or delete it.",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor ConflictingModelManifests = new(
+        id: "RDCTX009",
+        title: "EF model manifests map a member to different fields",
+        messageFormat: "EF model manifests map '{0}' to different fields ('{1}' and '{2}'), in different contexts or for different ownerships of an owned type. Readonly entities are shared by all contexts, so the manifests are not used for this member; its field is inferred from naming conventions.",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor InvalidModelManifest = new(
+        id: "RDCTX007",
+        title: "EF model manifest cannot be read",
+        messageFormat: "The EF model manifest '{0}' cannot be read: {1}. It is not used. Regenerate it with 'dotnet ef migrations add' (or ReadonlyModelManifest.Write), or delete it.",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public static readonly DiagnosticDescriptor StoreNamesNotRestored = new(
         id: "RDCTX005",
         title: "Conventional store names of readonly entities are not restored",
