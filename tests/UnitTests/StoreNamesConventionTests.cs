@@ -121,6 +121,22 @@ namespace UnitTests
         public int StoreBookId() => 5;
     }
 
+    /// <summary>Principals named X and ReadOnlyX: the readonly shadow key of X has the original name of the key of ReadOnlyX.</summary>
+    public sealed class StoreClerk
+    {
+        public int Id { get; set; }
+    }
+
+    public sealed class ReadOnlyStoreClerk
+    {
+        public int Id { get; set; }
+    }
+
+    public sealed class StoreShift
+    {
+        public int Id { get; set; }
+    }
+
     /// <summary>Two relationships to one principal without navigations on the dependent: two numbered shadow keys.</summary>
     public sealed class StoreLetter
     {
@@ -199,6 +215,8 @@ namespace UnitTests
             });
             modelBuilder.Entity<StoreGift>().HasOne<StoreBook>().WithMany();
             modelBuilder.Entity<StoreReview>().HasOne<StoreBook>().WithMany();
+            modelBuilder.Entity<StoreShift>().HasOne<StoreClerk>().WithMany();
+            modelBuilder.Entity<StoreShift>().HasOne<ReadOnlyStoreClerk>().WithMany();
             modelBuilder.Entity<StoreParcel>(parcel =>
             {
                 parcel.Property(p => p.Id).HasColumnName("ReadOnlyStoreParcelId");
@@ -247,6 +265,8 @@ namespace UnitTests
             Assert.Contains("StoreRefund.AccountReadOnlyStoreAccountId1", expected);
             Assert.Contains("StoreGift.StoreBookId1", expected);
             Assert.Contains("StoreReview.StoreBookId", expected);
+            Assert.Contains("StoreShift.StoreClerkId", expected);
+            Assert.Contains("StoreShift.ReadOnlyStoreClerkId", expected);
             Assert.Contains("ReadOnlyStorePage.Id", expected);
             Assert.Contains("StorePage.Id", expected);
             Assert.Equal(2, expected.Count(column => column.StartsWith("StoreDocument.", StringComparison.Ordinal) && column.EndsWith("Code", StringComparison.Ordinal)));
