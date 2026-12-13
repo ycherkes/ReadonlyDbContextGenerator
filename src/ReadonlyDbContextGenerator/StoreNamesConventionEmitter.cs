@@ -422,7 +422,8 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                }");
             builder.AppendLine();
             builder.AppendLine("                // Shadow keys already restored keep their readonly property names: their columns hold the original names.");
-            builder.AppendLine("                foreach (var type in entityType.GetRootType().GetDerivedTypesInclusive())");
+            builder.AppendLine("                // The types EF Core checks (FindMembersInHierarchy): base types and derived types, not siblings.");
+            builder.AppendLine("                foreach (var type in global::System.Linq.Enumerable.Concat(entityType.GetAllBaseTypesInclusive(), entityType.GetDerivedTypes()))");
             builder.AppendLine("                {");
             builder.AppendLine("                    foreach (var other in type.GetDeclaredProperties())");
             builder.AppendLine("                    {");
