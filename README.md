@@ -15,6 +15,7 @@ Generate a read-only counterpart of your existing EF Core DbContext, entities, a
 - **DDD** — query domain data without exposing state-changing domain behavior.
 - **Reporting** — use a dedicated query model for reports and dashboards.
 - **Safer data access** — catch accidental entity modifications at compile time and block `SaveChanges` at runtime.
+- **Self-documenting code** — names like `ReadOnlyOrder` and `IReadOnlyAppDbContext` make read-only intent explicit in method signatures, dependencies, and code reviews.
 - **Incremental refactoring** — identify and separate read-only code paths from those that mutate state, without redesigning your persistence layer upfront.
 
 When refactoring an existing application, gradually replace your regular DbContext with the generated read-only interface in query-oriented services. Compiler errors reveal dependencies on mutable entities and unavailable write APIs, helping you separate reads from writes without a large-scale architectural rewrite. No CQRS or DDD adoption is required.
@@ -100,6 +101,8 @@ public class OrderQueryService(IReadOnlyAppDbContext db)
 ```
 
 You can use familiar EF Core features such as LINQ, projections, navigation properties, and asynchronous queries. No repository abstraction or custom query API is required.
+
+The generated type names also communicate intent without requiring readers to inspect the implementation. For example, `CalculateTotal(ReadOnlyOrder order)` explicitly accepts a read-only view of an order, unlike `CalculateTotal(Order order)`. This makes read and mutation paths easier to distinguish when navigating or reviewing code.
 
 The separate types make accidental mutations visible to the compiler:
 
