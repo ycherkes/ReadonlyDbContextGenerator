@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.8.0
 Entities that can be changed in memory, and fixes found by running the generator on open-source projects.
 
 - **MSBuild property `ReadonlyDbContextGenerator_Setters`**: `Init` (default, as before) or `Original` (readonly entities keep the declared accessors). With `Original`, methods that assign properties can be copied, so they no longer give `RDCTX003`, and interfaces with setters are kept.
