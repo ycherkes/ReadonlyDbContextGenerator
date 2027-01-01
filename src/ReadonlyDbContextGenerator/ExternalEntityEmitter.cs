@@ -191,6 +191,20 @@ internal sealed class ExternalEntityEmitter
             .FirstOrDefault(f => f != null);
         if (backingField != null)
         {
+            if (isCollectionNavigation && keepsSetter)
+            {
+                // The same type as without the setter (see below).
+                var isReadOnlyField = IsReadOnlyCollection(backingField.Type);
+                var converts = _analysis.AllMembersCompilation.HasImplicitConversion(backingField.Type, property.Type);
+                var keepsType = !exposesReadOnlyCollection || (!isReadOnlyField && converts);
+                var declaredType = keepsType ? Render(property.Type) : propertyType;
+                var cast = (keepsType ? converts : isReadOnlyField) ? "" : $"({declaredType})";
+                if (CollectionSetterBody(property, backingField, element, keepsType) is { } body)
+                {
+                    return $"{accessibility} {declaredType} {name} {{ {AccessorAccessibility(property, property.GetMethod)}get => {cast}{Escape(backingField.Name)}; {AccessorAccessibility(property, property.SetMethod)}set {body} }}";
+                }
+            }
+
             if (exposesReadOnlyCollection)
             {
                 if (IsReadOnlyCollection(backingField.Type))
@@ -216,6 +230,8 @@ internal sealed class ExternalEntityEmitter
                 if (property.SetMethod != null && _analysis.AllMembersCompilation.HasImplicitConversion(property.Type, backingField.Type))
                 {
                     var field = Escape(backingField.Name);
+                    // Only an init accessor can assign a readonly field.
+                    setter = backingField.IsReadOnly && keepsSetter ? "init" : setter;
                     return $"{accessibility} {propertyType} {name} {{ {AccessorAccessibility(property, property.GetMethod)}get => {field}; {AccessorAccessibility(property, property.SetMethod)}{setter} => {field} = value; }}";
                 }
 
@@ -246,6 +262,70 @@ internal sealed class ExternalEntityEmitter
 
         return null;
     }
+
+    /// <summary>
+    /// The setter of a collection navigation over a field; the original body is IL only. The value is assigned when the
+    /// field can hold it and copied to a collection of the field's type otherwise. A readonly field keeps its collection,
+    /// which gets the new items. Null when the field can be set in none of these ways.
+    /// </summary>
+    /// <param name="keepsType">Whether the property has its own type rather than <c>IReadOnlyCollection</c>.</param>
+    private string CollectionSetterBody(IPropertySymbol property, IFieldSymbol backingField, ITypeSymbol element, bool keepsType)
+    {
+        var field = Escape(backingField.Name);
+        if (!backingField.IsReadOnly)
+        {
+            var accepts = keepsType
+                ? _analysis.AllMembersCompilation.HasImplicitConversion(property.Type, backingField.Type)
+                : IsGeneric(backingField.Type, SpecialType.System_Collections_Generic_IReadOnlyCollection_T, element)
+                  || IsGeneric(backingField.Type, SpecialType.System_Collections_Generic_IEnumerable_T, element);
+            if (accepts)
+            {
+                return $"=> {field} = value;";
+            }
+
+            if (CopyOfValue(backingField.Type, element) is { } copy)
+            {
+                return $"=> {field} = value is null ? null : {copy};";
+            }
+        }
+
+        if (backingField.Type is INamedTypeSymbol { IsValueType: false } type
+            && type.AllInterfaces.Concat([type]).Any(i => IsGeneric(i, SpecialType.System_Collections_Generic_ICollection_T, element)))
+        {
+            // The items are copied first: the value can be a view of the field.
+            var item = Render(element);
+            return $"{{ var items = new global::System.Collections.Generic.List<{item}>(value); var target = (global::System.Collections.Generic.ICollection<{item}>){field}; target.Clear(); foreach (var item in items) {{ target.Add(item); }} }}";
+        }
+
+        return null;
+    }
+
+    /// <summary>A new collection of a field's type with the items of <c>value</c>; null when it cannot be created from them.</summary>
+    private string CopyOfValue(ITypeSymbol type, ITypeSymbol element)
+    {
+        if (type is not INamedTypeSymbol { TypeArguments.Length: 1 } named || !SymbolEqualityComparer.Default.Equals(named.TypeArguments[0], element))
+        {
+            return null;
+        }
+
+        if (named.TypeKind == TypeKind.Interface)
+        {
+            return CollectionInitializer(named) is { } empty && empty.EndsWith("()", StringComparison.Ordinal)
+                ? empty.Substring(0, empty.Length - 2) + "(value)"
+                : null;
+        }
+
+        return !named.IsAbstract && named.InstanceConstructors.Any(c => c.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Public
+                                                                       && c.Parameters.Length == 1
+                                                                       && IsGeneric(c.Parameters[0].Type, SpecialType.System_Collections_Generic_IEnumerable_T, element))
+            ? $"new {Render(named.WithNullableAnnotation(NullableAnnotation.NotAnnotated))}(value)"
+            : null;
+    }
+
+    private static bool IsGeneric(ITypeSymbol type, SpecialType definition, ITypeSymbol argument) =>
+        type is INamedTypeSymbol { TypeArguments.Length: 1 } named
+        && named.OriginalDefinition.SpecialType == definition
+        && SymbolEqualityComparer.Default.Equals(named.TypeArguments[0], argument);
 
     /// <summary>
     /// A field that a base type declares and the readonly counterpart of that base type keeps: a base type that is

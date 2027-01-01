@@ -181,6 +181,76 @@ public class EntityShapeTests
         Assert.Equal("Ann:a,b", Assembly.Load(stream.ToArray()).GetType("Probe")!.GetMethod("Run")!.Invoke(null, null));
     }
 
+    private const string FieldBackedDomain = """
+        using System.Collections.Generic;
+        using System.Linq;
+
+        namespace Shop.Domain
+        {
+            public class Line { public int Id { get; set; } }
+
+            public class Order
+            {
+                private IReadOnlyCollection<Line> _lines = new List<Line>();
+                private List<Line> _list = new();
+                private ICollection<Line> _items = new List<Line>();
+                private List<Line> _mixed = new();
+                private List<Line> _guarded = new();
+                private readonly List<Line> _filled = new();
+                public int Id { get; set; }
+                public List<Line> Filled { get => _filled; set { var items = value.ToArray(); _filled.Clear(); _filled.AddRange(items); } }
+                public IReadOnlyCollection<Line> Lines { get => _lines; set => _lines = value; }
+                public List<Line> List { get => _list; set => _list = value; }
+                public ICollection<Line> Items { get => _items; set => _items = value; }
+                public ICollection<Line> Mixed { get => _mixed; set => _mixed = new List<Line>(value); }
+                public IReadOnlyCollection<Line> Guarded { get => _guarded; private set => _guarded = new List<Line>(value); }
+            }
+        }
+        """;
+
+    private static readonly string FieldBackedContext = TouchContext.Replace("public class ShopContext : DbContext {",
+        "public class ShopContext : DbContext { public DbSet<Line> Lines { get; set; } = null!;");
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(false, "Original")]
+    [InlineData(true, "Original")]
+    public void OriginalSettersOfCollectionsOverFieldsAreKept(bool external, string? collections)
+    {
+        var (output, _) = Generate("Original", collections, external, FieldBackedDomain, FieldBackedContext);
+
+        string[] names = ["Lines", "List", "Items", "Mixed", "Guarded", "Filled"];
+        Assert.All(names, name => Assert.False(Property(output, name).SetMethod!.IsInitOnly));
+        Assert.Equal(Accessibility.Private, Property(output, "Guarded").SetMethod!.DeclaredAccessibility);
+        if (external && collections == null)
+        {
+            Assert.Equal("IReadOnlyCollection<ReadOnlyLine>", Type(Property(output, "Lines")));
+            Assert.Equal("IReadOnlyCollection<ReadOnlyLine>", Type(Property(output, "List")));
+        }
+
+        using var stream = new MemoryStream();
+        Assert.True(output.Emit(stream).Success);
+        var assembly = Assembly.Load(stream.ToArray());
+        var orderType = assembly.GetType(Property(output, "Lines").ContainingType.ToDisplayString())!;
+        var lineType = assembly.GetType(orderType.Namespace + ".ReadOnlyLine")!;
+        var order = Activator.CreateInstance(orderType, nonPublic: true)!;
+        foreach (var name in names)
+        {
+            var value = (System.Collections.IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(lineType))!;
+            var line = Activator.CreateInstance(lineType, nonPublic: true)!;
+            value.Add(line);
+            var property = orderType.GetProperty(name)!;
+
+            property.GetSetMethod(nonPublic: true)!.Invoke(order, [value]);
+            Assert.Same(line, Assert.Single(((System.Collections.IEnumerable)property.GetValue(order)!).Cast<object>()));
+
+            // Assigning the property to itself keeps the items, also when the field is readonly.
+            property.GetSetMethod(nonPublic: true)!.Invoke(order, [property.GetValue(order)]);
+            Assert.Single(((System.Collections.IEnumerable)property.GetValue(order)!).Cast<object>());
+        }
+    }
+
     private const string TouchDomain = """
         namespace Shop.Domain
         {

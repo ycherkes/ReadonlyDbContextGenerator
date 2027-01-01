@@ -43,6 +43,7 @@ order.Lines.AddRange(await db.Lines.AsNoTracking().Where(l => l.OrderId == id).T
 - Use `AsNoTracking()` when you connect entities yourself. Tracked entities of one context are connected by EF Core as they are loaded, also with the default settings, so adding them by hand would add them twice.
 - Changes stay in memory: `SaveChanges` still throws, and nothing warns about a change that is never saved.
 - Members that are not public in the original stay so. A collection exposed as `IReadOnlyCollection<Line> Lines => _lines` cannot be filled from outside; add a method in your own part of the `partial` readonly type.
+- The body of a setter in another assembly is not known. For a collection over a field, the generated setter assigns the value, or copies its items when the field has another type or is `readonly`.
 
 An unknown value is reported with warning `RDCTX012`, and the default is used.
 
