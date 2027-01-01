@@ -177,6 +177,27 @@ namespace UnitTests
             Assert.NotNull(Assert.Single(readOnly.Users.Include(u => u.Profile)).Profile);
         }
 
+        [Fact]
+        public void TrackedEntitiesOfSeveralQueriesAreConnectedByEfCore()
+        {
+            using var connection = new SqliteConnection("Data Source=:memory:");
+            connection.Open();
+            using (var original = new FkDiscoveryContext(new DbContextOptionsBuilder<FkDiscoveryContext>().UseSqlite(connection).Options))
+            {
+                original.Database.EnsureCreated();
+                original.Add(new FkBasket { Items = { new FkBasketItem { Name = "mug" }, new FkBasketItem { Name = "cup" } } });
+                original.SaveChanges();
+            }
+
+            using var readOnly = new Generated.ReadOnlyFkDiscoveryContext(new DbContextOptionsBuilder<Generated.ReadOnlyFkDiscoveryContext>().UseSqlite(connection).Options);
+
+            // No Include and no assignment: init setters and read-only collections are enough.
+            var basket = readOnly.Baskets.Single();
+            readOnly.Set<Generated.ReadOnlyFkBasketItem>().Where(i => i.FkBasketId == basket.Id).Load();
+
+            Assert.Equal(["cup", "mug"], basket.Items.Select(i => i.Name).Order());
+        }
+
         private static List<string> Describe(IModel model)
         {
             var result = new List<string>();

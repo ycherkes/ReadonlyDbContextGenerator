@@ -41,10 +41,13 @@ internal sealed class ExternalEntityEmitter
     private readonly Dictionary<string, string> _configuredFields = new(StringComparer.Ordinal);
     private readonly HashSet<IAssemblySymbol> _reportedReferenceAssemblies = new(SymbolEqualityComparer.Default);
 
+    private readonly EntityShapes _shapes;
+
     public ExternalEntityEmitter(GenerationAnalysis analysis, IReadOnlyDictionary<ITypeSymbol, string> generatedTypeNames,
         EntityClassifier classifier, string generatedNamespace, IEnumerable<SyntaxNode> contextAndConfigurationSyntax,
-        ModelManifestSet manifests = null)
+        ModelManifestSet manifests, EntityShapes shapes)
     {
+        _shapes = shapes;
         _manifests = manifests ?? ModelManifestSet.Empty;
         _analysis = analysis;
         _readonlyNameByMetadataName = generatedTypeNames.ToDictionary(pair => SymbolHelper.GetFullMetadataName(pair.Key), pair => pair.Value, StringComparer.Ordinal);
@@ -77,6 +80,7 @@ internal sealed class ExternalEntityEmitter
 
         var fields = view.GetMembers().OfType<IFieldSymbol>().Where(field => !field.IsStatic && !field.IsConst && !field.IsImplicitlyDeclared).ToList();
         var members = new StringBuilder();
+        var shape = _shapes.Of(type);
 
         // EF Core materializes the entity through a parameterless constructor and the property accessors. Readonly
         // counterparts of derived types call it, so it is private only in sealed types. It stays public when the original is:
@@ -103,7 +107,7 @@ internal sealed class ExternalEntityEmitter
                      .Where(p => !p.IsStatic && !p.IsIndexer && !p.IsImplicitlyDeclared && p.ExplicitInterfaceImplementations.Length == 0)
                      .Where(p => !userMembers.Contains(p.Name) && IsAccessible(p.Type)))
         {
-            var declaration = EmitProperty(view, property, fields, readonlyName, reportDiagnostic);
+            var declaration = EmitProperty(view, property, fields, readonlyName, shape, reportDiagnostic);
             if (declaration != null)
             {
                 members.Append(Oblivious(property.Type, Attributes(property.GetAttributes(), "    ") + declaration + Environment.NewLine));
@@ -133,17 +137,19 @@ internal sealed class ExternalEntityEmitter
         type is ITypeParameterSymbol || _analysis.AllMembersCompilation.IsSymbolAccessibleWithin(type, _analysis.AllMembersCompilation.Assembly);
 
     private string EmitProperty(INamedTypeSymbol type, IPropertySymbol property, IReadOnlyList<IFieldSymbol> fields, string readonlyName,
-        Action<Diagnostic> reportDiagnostic)
+        EntityShape shape, Action<Diagnostic> reportDiagnostic)
     {
         var accessibility = Accessibility(property.DeclaredAccessibility) + VirtualModifiers(property);
         var isCollectionNavigation = TryGetCollectionNavigationElement(property.Type, out var element);
-        var propertyType = isCollectionNavigation
+        var exposesReadOnlyCollection = isCollectionNavigation && !shape.KeepsCollections;
+        var propertyType = exposesReadOnlyCollection
             ? $"global::System.Collections.Generic.IReadOnlyCollection<{Render(element)}>{(IsAnnotated(property.Type) ? "?" : "")}"
             : Render(property.Type);
         var name = Escape(property.Name);
-        var setter = EntityClassifier.OverridesPropertyOfKeptBase(property) ? "set" : "init";
+        var keepsSetter = shape.KeepsSetters && property.SetMethod is { IsInitOnly: false };
+        var setter = keepsSetter || EntityClassifier.OverridesPropertyOfKeptBase(property) ? "set" : "init";
 
-        // An auto-property: a stored value with the original accessors; a setter becomes init.
+        // An auto-property: a stored value with the original accessors; a setter becomes init unless setters are kept.
         if (fields.Any(field => field.Name == $"<{property.Name}>k__BackingField"))
         {
             var accessors = new StringBuilder("{ ");
@@ -156,9 +162,10 @@ internal sealed class ExternalEntityEmitter
             accessors.Append('}');
 
             // A collection navigation starts empty, as the original most likely does, unless it is declared nullable.
-            var initializer = isCollectionNavigation && !IsAnnotated(property.Type)
-                ? $" = new global::System.Collections.Generic.List<{Render(element)}>();"
-                : "";
+            var emptyCollection = !isCollectionNavigation || IsAnnotated(property.Type) ? null
+                : exposesReadOnlyCollection ? $"new global::System.Collections.Generic.List<{Render(element)}>()"
+                : CollectionInitializer(property.Type);
+            var initializer = emptyCollection == null ? "" : $" = {emptyCollection};";
             return $"{accessibility} {propertyType} {name} {accessors}{initializer}";
         }
 
@@ -172,7 +179,7 @@ internal sealed class ExternalEntityEmitter
             .FirstOrDefault(f => f != null);
         if (backingField != null)
         {
-            if (isCollectionNavigation)
+            if (exposesReadOnlyCollection)
             {
                 if (IsReadOnlyCollection(backingField.Type))
                 {
@@ -201,6 +208,12 @@ internal sealed class ExternalEntityEmitter
                 }
 
                 return $"{accessibility} {propertyType} {name} => {Escape(backingField.Name)};";
+            }
+
+            if (isCollectionNavigation)
+            {
+                // The original casts as well (ICollection<T> Lines => (ICollection<T>)_lines).
+                return $"{accessibility} {propertyType} {name} => ({propertyType}){Escape(backingField.Name)};";
             }
         }
 

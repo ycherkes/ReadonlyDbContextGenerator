@@ -92,6 +92,22 @@ internal static class DiagnosticDescriptors
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor UnknownEntityShape = new(
+        id: "RDCTX012",
+        title: "Unknown value of a ReadonlyDbContextGenerator property",
+        messageFormat: "{0} is '{1}', which is not {2}; {3} is used",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor SharedEntityShape = new(
+        id: "RDCTX013",
+        title: "Readonly entities are shared with a context that has other settings",
+        messageFormat: "'{0}' sets {1}, but it shares {2} with a context that keeps the original {3}; contexts share readonly entities, so these keep them here as well",
+        category: "SourceGeneration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public static readonly DiagnosticDescriptor SkippedExternalDbSet = new(
         id: "RDCTX001",
         title: "Readonly DbContext skipping external DbSet",

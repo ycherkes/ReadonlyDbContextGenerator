@@ -30,6 +30,7 @@ internal static class CodeGenerator
             info = WithConfigurationsOfGeneratedContexts(info, analysis, manifests);
         }
 
+        var inputInfo = info;
         var discovery = DiscoverEntityTypes(info, analysis, manifests);
         info = discovery.Info;
         var (contextAndConfigurationSyntax, classifier, entityTypes) = (discovery.ContextAndConfigurationSyntax, discovery.Classifier, discovery.EntityTypes);
@@ -60,10 +61,15 @@ internal static class CodeGenerator
             }
         }
 
+        var shapes = EntityShapes.Create(info.Shape, info.DbContexts.Select(dbContext => dbContext.TypeSymbol).ToList(), entityTypes,
+            dbContext => EntityTypesOfContext(inputInfo, dbContext, analysis, manifests), context.ReportDiagnostic);
+
         // Which methods are copied to the readonly entities: those that copied code needs (see MemberTransferPlan).
         // Contexts and configurations are starting points too, e.g. `OrderStatus.FromValue` in HasConversion.
-        var transferPlan = MemberTransferPlan.Create(entityTypes, contextAndConfigurationSyntax, info.Compilation);
-        var collectionsKeepingTheirType = FindCollectionsKeepingTheirType(entityTypes, contextAndConfigurationSyntax, transferPlan, info.Compilation);
+        var transferPlan = MemberTransferPlan.Create(entityTypes, contextAndConfigurationSyntax, info.Compilation, type => shapes.Of(type).KeepsSetters);
+        var collectionsKeepingTheirType = shapes.AllKeepCollections
+            ? ImmutableHashSet<ISymbol>.Empty
+            : FindCollectionsKeepingTheirType(entityTypes, contextAndConfigurationSyntax, transferPlan, info.Compilation);
         foreach (var blocked in transferPlan.Blocked)
         {
             context.ReportDiagnostic(Diagnostic.Create(
@@ -84,10 +90,10 @@ internal static class CodeGenerator
         // that item and the others are still generated.
         var output = new IsolatedSourceOutput(context);
 
-        GenerateReadOnlyEntities(output, info, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier);
+        GenerateReadOnlyEntities(output, info, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier, shapes);
 
         // Entities from other assemblies have no source: their readonly counterparts are built from metadata.
-        var externalEmitter = new ExternalEntityEmitter(analysis, generatedTypeNames, classifier, commonNamespace, contextAndConfigurationSyntax, manifests);
+        var externalEmitter = new ExternalEntityEmitter(analysis, generatedTypeNames, classifier, commonNamespace, contextAndConfigurationSyntax, manifests, shapes);
         foreach (var externalType in entityTypes.OfType<INamedTypeSymbol>().Where(ExternalEntityEmitter.IsExternal))
         {
             output.TryAdd(EntityItem(externalType), Location.None, () =>
@@ -102,7 +108,7 @@ internal static class CodeGenerator
             output.TryAdd($"configuration '{config.ConfigType?.ToDisplayString()}'", config.SyntaxNode.Identifier.GetLocation(), () =>
             {
                 var readonlyEntityConfigTypeName = GetReadonlyTypeName(config.ConfigType, generatedTypeNames);
-                var configSyntax = ModifyEntityConfigSyntax(generatedTypeNames, config.SyntaxNode!, info.Compilation, commonNamespace, readonlyEntityConfigTypeName);
+                var configSyntax = ModifyEntityConfigSyntax(generatedTypeNames, config.SyntaxNode!, info.Compilation, commonNamespace, readonlyEntityConfigTypeName, shapes.Of(config.EntityType));
                 return [($"{GetSourceHintName(config.EntityType, readonlyEntityConfigTypeName)}.g.cs", configSyntax)];
             });
         }
@@ -132,18 +138,18 @@ internal static class CodeGenerator
         foreach (var dbContext in info.DbContexts)
         {
             output.TryAdd($"context '{dbContext.TypeSymbol.ToDisplayString()}'", dbContext.SyntaxNode.Identifier.GetLocation(),
-                () => GenerateDbContextSources(dbContext, info, commonNamespace, generatedTypeNames, storeNames));
+                () => GenerateDbContextSources(dbContext, info, commonNamespace, generatedTypeNames, storeNames, shapes.OfContext(dbContext.TypeSymbol)));
         }
     }
 
     private static IEnumerable<(string HintName, string Source)> GenerateDbContextSources(DbContextInfo dbContext, AggregatedInfo info,
-        string commonNamespace, Dictionary<ITypeSymbol, string> generatedTypeNames, StoreNamesConventionEmitter storeNames)
+        string commonNamespace, Dictionary<ITypeSymbol, string> generatedTypeNames, StoreNamesConventionEmitter storeNames, EntityShape shape)
     {
         var readonlyDbContextName = GetReadonlyTypeName(dbContext.TypeSymbol, generatedTypeNames);
         var queryableSets = GetQueryableSets(dbContext, generatedTypeNames);
         var registerConvention = storeNames != null;
 
-        var readOnlyDbContextCode = ModifyDbContextSyntax(dbContext, dbContext.SyntaxNode!, info.Compilation, commonNamespace, generatedTypeNames, queryableSets, registerConvention);
+        var readOnlyDbContextCode = ModifyDbContextSyntax(dbContext, dbContext.SyntaxNode!, info.Compilation, commonNamespace, generatedTypeNames, queryableSets, registerConvention, shape);
         var sources = new List<(string, string)>
         {
             ($"{readonlyDbContextName}.g.cs", readOnlyDbContextCode.NormalizeWhitespace(eol: Environment.NewLine).ToFullString())
@@ -154,7 +160,7 @@ internal static class CodeGenerator
         var otherDeclarations = GetOtherPartialDeclarations(dbContext.TypeSymbol, dbContext.SyntaxNode!);
         for (var i = 0; i < otherDeclarations.Count; i++)
         {
-            var partCode = GenerateDbContextPartSyntax(dbContext, otherDeclarations[i], info.Compilation, commonNamespace, generatedTypeNames, registerConvention);
+            var partCode = GenerateDbContextPartSyntax(dbContext, otherDeclarations[i], info.Compilation, commonNamespace, generatedTypeNames, registerConvention, shape);
             sources.Add(($"{readonlyDbContextName}.{i + 1}.g.cs", partCode.NormalizeWhitespace(eol: Environment.NewLine).ToFullString()));
         }
 
@@ -237,6 +243,15 @@ internal static class CodeGenerator
 
         var entityTypes = GetEntityTypes(info.Entities, classifier, out var baseOnlyTypes);
         return new EntityDiscovery(info, contextAndConfigurationSyntax, classifier, entityTypes, baseOnlyTypes);
+    }
+
+    /// <summary>The types that the readonly model of one context uses.</summary>
+    private static IEnumerable<ITypeSymbol> EntityTypesOfContext(AggregatedInfo info, INamedTypeSymbol context, GenerationAnalysis analysis, ModelManifestSet manifests)
+    {
+        var contextManifests = manifests.ForContext(context);
+        var contextInfo = WithConfigurationsOfGeneratedContexts(
+            info.ForContext(info.DbContexts.First(dbContext => SymbolEqualityComparer.Default.Equals(dbContext.TypeSymbol, context))), analysis, contextManifests);
+        return DiscoverEntityTypes(contextInfo, analysis, contextManifests).EntityTypes;
     }
 
     private sealed class EntityDiscovery(AggregatedInfo info, List<SyntaxNode> contextAndConfigurationSyntax, EntityClassifier classifier, List<ITypeSymbol> entityTypes,
@@ -486,7 +501,7 @@ internal static class CodeGenerator
 
     private static void GenerateReadOnlyEntities(IsolatedSourceOutput output, AggregatedInfo info, string commonNamespace,
         Dictionary<ITypeSymbol, string> generatedTypeNames, MemberTransferPlan transferPlan, ISet<ISymbol> collectionsKeepingTheirType,
-        EntityClassifier classifier)
+        EntityClassifier classifier, EntityShapes shapes)
     {
         var processedEntities = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
         var additionalEntitiesToProcess = new List<EntityInfo>();
@@ -517,7 +532,7 @@ internal static class CodeGenerator
                         SyntaxNode = declaration
                     };
                     var readonlyFileName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
-                    var readOnlyEntityCode = ModifyEntitySyntax(declarationInfo, declaration, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier);
+                    var readOnlyEntityCode = ModifyEntitySyntax(declarationInfo, declaration, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier, shapes.Of(entity.Type));
                     var sourceHint = GetSourceHintName(entity.Type, readonlyFileName);
                     if (declarations.Length > 1)
                     {
@@ -547,7 +562,7 @@ internal static class CodeGenerator
                     output.TryAdd(EntityItem(entity.Type), GetIdentifierLocation(entity.SyntaxNode), () =>
                     {
                         var readonlyFileName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
-                        var readOnlyEntityCode = ModifyEntitySyntax(entity, entity.SyntaxNode!, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier);
+                        var readOnlyEntityCode = ModifyEntitySyntax(entity, entity.SyntaxNode!, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier, shapes.Of(entity.Type));
                         return [($"{GetSourceHintName(entity.Type, readonlyFileName)}.g.cs", readOnlyEntityCode)];
                     });
                 }
@@ -1096,7 +1111,8 @@ internal static class CodeGenerator
         Dictionary<ITypeSymbol, string> generatedTypeNames,
         MemberTransferPlan transferPlan,
         ISet<ISymbol> collectionsKeepingTheirType,
-        EntityClassifier classifier)
+        EntityClassifier classifier,
+        EntityShape shape)
     {
 
         processedEntities.Add(entity.Type.OriginalDefinition);
@@ -1104,7 +1120,8 @@ internal static class CodeGenerator
         var rewriter = new PropertyInitializerRewriter(generatedTypeNames, sm, transferPlan);
         var readonlyClassName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
 
-        // Convert properties to init-only and navigation properties to IReadOnlyCollection<ReadOnlyEntity>
+        // Convert properties to init-only and navigation properties to IReadOnlyCollection<ReadOnlyEntity>, unless the
+        // project keeps the original setters or collections (EntityShape).
         var modifiedMembers = entitySyntax.Members
             .Select(member =>
             {
@@ -1204,7 +1221,8 @@ internal static class CodeGenerator
                         // produces converts to it. `ISet<Line> Lines => _set` would otherwise not compile (CS0266);
                         // such properties keep their original collection type with the element type rewritten.
                         if (!isCollection
-                            || CanExposeAsReadOnlyCollection((PropertyDeclarationSyntax)member, sm)
+                            || !shape.KeepsCollections
+                            && CanExposeAsReadOnlyCollection((PropertyDeclarationSyntax)member, sm)
                             && (declaredSymbol == null || !collectionsKeepingTheirType.Contains(declaredSymbol.OriginalDefinition)))
                         {
                             prop = prop.WithType(newTypeSyntax);
@@ -1223,7 +1241,7 @@ internal static class CodeGenerator
                     // Handle scalar properties and make them init-only
                     var setAccessor = prop.AccessorList?.Accessors.FirstOrDefault(a => a.Kind() == SyntaxKind.SetAccessorDeclaration);
 
-                    if (setAccessor != null && !EntityClassifier.OverridesPropertyOfKeptBase(declaredSymbol))
+                    if (setAccessor != null && !shape.KeepsSetters && !EntityClassifier.OverridesPropertyOfKeptBase(declaredSymbol))
                     {
                         var initAccessor = SyntaxFactory.AccessorDeclaration(SyntaxKind.InitAccessorDeclaration)
                             .WithModifiers(setAccessor.Modifiers)
@@ -1687,7 +1705,8 @@ internal static class CodeGenerator
             : SyntaxFactory.IdentifierName(readonlyName).WithTriviaFrom(receiver);
     }
 
-    private sealed class TypeReferenceRewriter(IReadOnlyDictionary<ITypeSymbol, string> typeNames, SemanticModel model) : CSharpSyntaxRewriter
+    private sealed class TypeReferenceRewriter(IReadOnlyDictionary<ITypeSymbol, string> typeNames, SemanticModel model,
+        bool keepsCollections = false) : CSharpSyntaxRewriter
     {
         public override SyntaxNode VisitIdentifierName(IdentifierNameSyntax node)
         {
@@ -1774,7 +1793,7 @@ internal static class CodeGenerator
             }
 
             // Special handling: ValueComparer<List<ReadOnlyX>> should align with generated IReadOnlyCollection properties.
-            if (node.Identifier.Text == "ValueComparer" && node.TypeArgumentList.Arguments.Count == 1)
+            if (!keepsCollections && node.Identifier.Text == "ValueComparer" && node.TypeArgumentList.Arguments.Count == 1)
             {
                 if (node.TypeArgumentList.Arguments[0] is GenericNameSyntax { Identifier.Text: "List" or "IList" or "ICollection" or "IEnumerable" } listArg
                     && listArg.TypeArgumentList.Arguments.Count == 1)
@@ -1835,7 +1854,7 @@ internal static class CodeGenerator
     private static CompilationUnitSyntax ModifyDbContextSyntax(DbContextInfo dbContext,
         ClassDeclarationSyntax dbContextSyntax, Compilation compilation, string commonNamespace,
         IReadOnlyDictionary<ITypeSymbol, string> types,
-        IReadOnlyList<QueryableSet> queryableSets, bool registerConvention)
+        IReadOnlyList<QueryableSet> queryableSets, bool registerConvention, EntityShape shape)
     {
         // Add the IReadOnlyDbContext interface to the BaseList
         var sm = compilation.GetSemanticModel(dbContextSyntax.SyntaxTree);
@@ -1844,7 +1863,7 @@ internal static class CodeGenerator
         var readonlyDbContextInterfaceName = $"I{readonlyDbContextIdentifier}";
         var newBaseList = baseList.AddTypes(SyntaxFactory.SimpleBaseType(SyntaxFactory.ParseTypeName($"I{readonlyDbContextIdentifier}")));
 
-        var typeReferenceRewriter = new TypeReferenceRewriter(types, sm);
+        var typeReferenceRewriter = new TypeReferenceRewriter(types, sm, shape.KeepsCollections);
 
         var newDbContextSyntax = WithoutGenerateReadOnlyAttribute(dbContextSyntax, (ClassDeclarationSyntax)typeReferenceRewriter.Visit(dbContextSyntax), sm);
 
@@ -2043,10 +2062,10 @@ internal static class CodeGenerator
     /// </summary>
     private static CompilationUnitSyntax GenerateDbContextPartSyntax(DbContextInfo dbContext,
         ClassDeclarationSyntax declaration, Compilation compilation, string commonNamespace,
-        IReadOnlyDictionary<ITypeSymbol, string> types, bool registerConvention)
+        IReadOnlyDictionary<ITypeSymbol, string> types, bool registerConvention, EntityShape shape)
     {
         var semanticModel = compilation.GetSemanticModel(declaration.SyntaxTree);
-        var rewriter = new TypeReferenceRewriter(types, semanticModel);
+        var rewriter = new TypeReferenceRewriter(types, semanticModel, shape.KeepsCollections);
         var rewritten = WithoutGenerateReadOnlyAttribute(declaration, (ClassDeclarationSyntax)rewriter.Visit(declaration), semanticModel);
 
         var part = AddPartialKeyword(rewritten)
@@ -2426,12 +2445,12 @@ internal static class CodeGenerator
     }
 
     private static string ModifyEntityConfigSyntax(IReadOnlyDictionary<ITypeSymbol, string> typeNames,
-        ClassDeclarationSyntax configSyntax, Compilation compilation, string commonNamespace, string readonlyEntityConfigTypeName)
+        ClassDeclarationSyntax configSyntax, Compilation compilation, string commonNamespace, string readonlyEntityConfigTypeName, EntityShape shape)
     {
         var newIdentifier = SyntaxFactory.Identifier(readonlyEntityConfigTypeName);
         var sm = compilation.GetSemanticModel(configSyntax.SyntaxTree);
 
-        var typeReferenceRewriter = new TypeReferenceRewriter(typeNames, sm);
+        var typeReferenceRewriter = new TypeReferenceRewriter(typeNames, sm, shape.KeepsCollections);
 
         var newConfigSyntax = (ClassDeclarationSyntax)typeReferenceRewriter.Visit(configSyntax);
 

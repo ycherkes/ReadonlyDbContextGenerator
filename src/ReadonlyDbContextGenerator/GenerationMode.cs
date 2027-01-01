@@ -11,7 +11,7 @@ namespace ReadonlyDbContextGenerator;
 /// <list type="bullet">
 /// <item><c>Auto</c> (default): the contexts marked with <c>[GenerateReadOnly]</c>, or every context when none is marked.</item>
 /// <item><c>Attribute</c>: only the contexts marked with <c>[GenerateReadOnly]</c>.</item>
-/// <item><c>All</c>: every context; the attribute is ignored.</item>
+/// <item><c>All</c>: every context; the attribute only carries settings (see <see cref="EntityShapes"/>).</item>
 /// </list>
 /// </summary>
 internal enum GenerationMode
@@ -49,6 +49,31 @@ internal static class GenerationModeOptions
             [global::System.Diagnostics.Conditional("READONLYDBCONTEXTGENERATOR_USAGES")]
             internal sealed class {{AttributeName}} : global::System.Attribute
             {
+                /// <summary>The setters of the readonly entities of this context. Not set: the MSBuild property ReadonlyDbContextGenerator_Setters.</summary>
+                public ReadOnlyEntitySetters Setters { get; set; }
+
+                /// <summary>The collection navigations of the readonly entities of this context. Not set: the MSBuild property ReadonlyDbContextGenerator_Collections.</summary>
+                public ReadOnlyEntityCollections Collections { get; set; }
+            }
+
+            /// <summary>The setters of readonly entities. An entity of several contexts keeps the original ones when one of the contexts does.</summary>
+            internal enum ReadOnlyEntitySetters
+            {
+                /// <summary>Setters become init.</summary>
+                Init = 0,
+
+                /// <summary>The declared accessors.</summary>
+                Original = 1
+            }
+
+            /// <summary>The collection navigations of readonly entities. An entity of several contexts keeps the original ones when one of the contexts does.</summary>
+            internal enum ReadOnlyEntityCollections
+            {
+                /// <summary>IReadOnlyCollection of the readonly type.</summary>
+                ReadOnly = 0,
+
+                /// <summary>The declared collection type with readonly elements.</summary>
+                Original = 1
             }
         }
 
@@ -74,7 +99,10 @@ internal static class GenerationModeOptions
     }
 
     public static bool IsMarked(INamedTypeSymbol context) =>
-        context.GetAttributes().Any(attribute => attribute.AttributeClass?.ToDisplayString() == AttributeMetadataName);
+        context.GetAttributes().Any(IsGenerateReadOnly);
+
+    public static bool IsGenerateReadOnly(AttributeData attribute) =>
+        attribute.AttributeClass?.ToDisplayString() == AttributeMetadataName;
 
     /// <summary>The contexts that get readonly counterparts in this mode.</summary>
     public static ImmutableArray<T> Select<T>(ImmutableArray<T> contexts, Func<T, INamedTypeSymbol> type, GenerationMode mode)

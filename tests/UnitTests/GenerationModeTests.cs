@@ -299,7 +299,7 @@ public class GenerationModeTests
             Microsoft.CodeAnalysis.Text.SourceText.From(text);
     }
 
-    private sealed class OptionsProvider(Dictionary<string, string> values) : AnalyzerConfigOptionsProvider
+    internal sealed class OptionsProvider(Dictionary<string, string> values) : AnalyzerConfigOptionsProvider
     {
         public override AnalyzerConfigOptions GlobalOptions { get; } = new Options(values);
         public override AnalyzerConfigOptions GetOptions(SyntaxTree tree) => new Options([]);

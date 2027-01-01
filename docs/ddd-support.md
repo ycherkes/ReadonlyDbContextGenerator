@@ -13,7 +13,7 @@ Rich domain models are supported in part. The following shapes produce a working
 - references to other aggregates by id;
 - owned value objects (`OwnsOne`) and complex properties.
 
-Methods are copied to readonly entities only when copied code needs them; behaviour such as `Submit()` is not. A method that assigns properties cannot be copied, because properties are `init`-only in readonly entities; members that depend on one are reported with warning `RDCTX003`.
+Methods are copied to readonly entities only when copied code needs them; behaviour such as `Submit()` is not. A method that assigns properties cannot be copied, because properties are `init`-only in readonly entities (unless `ReadonlyDbContextGenerator_Setters` is `Original`); members that depend on one are reported with warning `RDCTX003`.
 
 ### Store names
 

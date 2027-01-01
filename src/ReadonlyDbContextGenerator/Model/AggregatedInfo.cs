@@ -9,7 +9,8 @@ internal sealed class AggregatedInfo(
     ImmutableArray<EntityInfo> entities,
     Compilation compilation,
     ImmutableArray<ModelManifest> manifests = default,
-    bool excludesContexts = false)
+    bool excludesContexts = false,
+    EntityShape shape = default)
 {
     public ImmutableArray<DbContextInfo> DbContexts { get; } = dbContexts;
     public ImmutableArray<EntityInfo> Entities { get; } = entities;
@@ -25,9 +26,16 @@ internal sealed class AggregatedInfo(
     /// </summary>
     public bool ExcludesContexts { get; } = excludesContexts;
 
+    /// <summary>Whether readonly entities keep the original setters and collection types, for contexts that do not set it.</summary>
+    public EntityShape Shape { get; } = shape;
+
+    /// <summary>The same input with one context only.</summary>
+    public AggregatedInfo ForContext(DbContextInfo dbContext) =>
+        new(ImmutableArray.Create(dbContext), Configurations, dbContext.Entities.ToImmutableArray(), Compilation, Manifests, excludesContexts: true, Shape);
+
     public AggregatedInfo WithConfigurations(ImmutableArray<EntityConfigInfo> configurations) =>
-        new(DbContexts, configurations, Entities, Compilation, Manifests, ExcludesContexts);
+        new(DbContexts, configurations, Entities, Compilation, Manifests, ExcludesContexts, Shape);
 
     public AggregatedInfo WithEntities(ImmutableArray<EntityInfo> entities) =>
-        new(DbContexts, Configurations, entities, Compilation, Manifests, ExcludesContexts);
+        new(DbContexts, Configurations, entities, Compilation, Manifests, ExcludesContexts, Shape);
 }

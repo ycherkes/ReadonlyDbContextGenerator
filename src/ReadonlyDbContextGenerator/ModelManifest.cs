@@ -452,6 +452,13 @@ internal sealed class ModelManifestSet
         return new ModelManifestSet(valid, members);
     }
 
+    /// <summary>The manifests of one context.</summary>
+    public ModelManifestSet ForContext(INamedTypeSymbol context)
+    {
+        var name = SymbolHelper.GetFullMetadataName(context);
+        return new ModelManifestSet(Manifests.Where(manifest => manifest.Context == name).ToList(), _members);
+    }
+
     /// <summary>
     /// Metadata names of the CLR types that get readonly counterparts: entity types (owned types included) and complex
     /// types, which the generator finds as it finds types named by <c>ComplexProperty</c>.
