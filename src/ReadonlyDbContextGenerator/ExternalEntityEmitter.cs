@@ -93,7 +93,7 @@ internal sealed class ExternalEntityEmitter
         }
 
         // Members of types that this project cannot name (internal to the other assembly) cannot be declared here.
-        foreach (var field in fields.Where(field => !field.Name.StartsWith("<", StringComparison.Ordinal) && !userMembers.Contains(field.Name) && IsAccessible(field.Type)))
+        foreach (var field in fields.Where(field => !field.Name.StartsWith("<", StringComparison.Ordinal) && !userMembers.Contains(field.Name) && CanRender(field.Type)))
         {
             // Field initializers are IL only. A collection field gets an empty collection, as the original most likely does,
             // so an unloaded navigation is empty rather than null; a field declared nullable stays null.
@@ -105,7 +105,7 @@ internal sealed class ExternalEntityEmitter
 
         foreach (var property in view.GetMembers().OfType<IPropertySymbol>()
                      .Where(p => !p.IsStatic && !p.IsIndexer && !p.IsImplicitlyDeclared && p.ExplicitInterfaceImplementations.Length == 0)
-                     .Where(p => !userMembers.Contains(p.Name) && IsAccessible(p.Type)))
+                     .Where(p => !userMembers.Contains(p.Name) && CanRender(p.Type)))
         {
             var declaration = EmitProperty(view, property, fields, readonlyName, shape, reportDiagnostic);
             if (declaration != null)
@@ -133,8 +133,20 @@ internal sealed class ExternalEntityEmitter
         return (hintName, source.ToString());
     }
 
+    /// <summary>
+    /// Whether this project can name a type as <see cref="Render"/> writes it: an internal type of the other assembly
+    /// with a readonly counterpart is written as the counterpart, which this project declares.
+    /// </summary>
+    private bool CanRender(ITypeSymbol type) => type switch
+    {
+        ITypeParameterSymbol => true,
+        IArrayTypeSymbol array => CanRender(array.ElementType),
+        INamedTypeSymbol named => named.TypeArguments.All(CanRender) && (TryGetReadonlyName(named, out _) || IsAccessible(named.OriginalDefinition)),
+        _ => IsAccessible(type)
+    };
+
     private bool IsAccessible(ITypeSymbol type) =>
-        type is ITypeParameterSymbol || _analysis.AllMembersCompilation.IsSymbolAccessibleWithin(type, _analysis.AllMembersCompilation.Assembly);
+        _analysis.AllMembersCompilation.IsSymbolAccessibleWithin(type, _analysis.AllMembersCompilation.Assembly);
 
     private string EmitProperty(INamedTypeSymbol type, IPropertySymbol property, IReadOnlyList<IFieldSymbol> fields, string readonlyName,
         EntityShape shape, Action<Diagnostic> reportDiagnostic)
