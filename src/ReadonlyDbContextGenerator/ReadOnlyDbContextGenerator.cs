@@ -32,6 +32,13 @@ public class ReadOnlyDbContextGenerator : IIncrementalGenerator
             }
         });
 
+        var shape = context.AnalyzerConfigOptionsProvider
+            .Select(static (options, _) => EntityShape.Read(options))
+            .WithTrackingName("EntityShape");
+        context.RegisterSourceOutput(context.AnalyzerConfigOptionsProvider.SelectMany(static (options, _) => EntityShape.ReadUnknown(options)),
+            static (spc, unknown) => spc.ReportDiagnostic(Diagnostic.Create(
+                DiagnosticDescriptors.UnknownEntityShape, Location.None, unknown.PropertyName, unknown.Value, unknown.KnownValues, unknown.Default)));
+
         var classesWithBaseList = context.SyntaxProvider.CreateSyntaxProvider(
             predicate: static (s, _) => SyntaxHelper.IsClassWithBaseList(s),
             transform: static (generatorSyntaxContext, _) => (ClassDeclarationSyntax)generatorSyntaxContext.Node
@@ -96,8 +103,10 @@ public class ReadOnlyDbContextGenerator : IIncrementalGenerator
             .Combine(context.CompilationProvider)
             .Combine(manifests)
             .Combine(mode)
-            .Select(static (withMode, _) =>
+            .Combine(shape)
+            .Select(static (withShape, _) =>
             {
+                var (withMode, entityShape) = withShape;
                 var ((combined, manifestFiles), (generationMode, _)) = withMode;
                 var allContexts = combined.Left.Left
                     .GroupBy(dbContext => dbContext.TypeSymbol, SymbolEqualityComparer.Default)
@@ -121,7 +130,7 @@ public class ReadOnlyDbContextGenerator : IIncrementalGenerator
                 var usedManifests = manifestFiles.Where(manifest => manifest?.Context == null || !leftOut.Contains(manifest.Context)).ToImmutableArray();
 
                 return new AggregatedInfo(dbContexts!, configs, aggregatedEntities, combined.Right, usedManifests,
-                    excludesContexts: dbContexts.Length < allContexts.Length);
+                    excludesContexts: dbContexts.Length < allContexts.Length, entityShape);
             })
             .WithTrackingName("GenerationModel");
 

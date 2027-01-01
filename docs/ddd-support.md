@@ -13,13 +13,17 @@ Rich domain models are supported in part. The following shapes produce a working
 - references to other aggregates by id;
 - owned value objects (`OwnsOne`) and complex properties.
 
-Methods are copied to readonly entities only when copied code needs them; behaviour such as `Submit()` is not. A method that assigns properties cannot be copied, because properties are `init`-only in readonly entities; members that depend on one are reported with warning `RDCTX003`.
+Methods are copied to readonly entities only when copied code needs them; behaviour such as `Submit()` is not. A method that assigns properties cannot be copied, because properties are `init`-only in readonly entities (unless `ReadonlyDbContextGenerator_Setters` is `Original`); members that depend on one are reported with warning `RDCTX003`.
 
 ### Store names
 
 EF Core derives some store names from type names: the table of an entity without a `DbSet`, default discriminator values, shadow foreign keys of relationships without a navigation (`HasOne<Customer>().WithMany()` gives `CustomerId`), implicit many-to-many join tables, and columns it prefixes with the type name to resolve a clash between TPH siblings. Readonly types are named `ReadOnlyX`, so every readonly context gets a model finalizing convention (`{ReadOnlyContext}.StoreNames.g.cs`) that restores the original names. It changes only names that are not configured explicitly, so `ToTable`, `HasColumnName`, `HasValue` and `HasForeignKey("...")` are kept as written.
 
+Use a string for such names, not `nameof` of an entity type: the copy of `ToTable(nameof(Order))` is `ToTable(nameof(ReadOnlyOrder))`, a table the database does not have. Write `ToTable("Order")`.
+
 Names EF Core builds from navigation names (column prefixes of owned types, foreign keys named after a navigation) are left as they are, because navigations keep their names, even when a navigation is named like a readonly type (`ReadOnlyAddress`). Foreign key names are rebuilt the way EF Core builds them, from the original type name and the principal key's name (`Customer` with key `CustomerId` gives `CustomerId`). Column names configured for one table (`ToTable("Orders", t => t.Property(...).HasColumnName(...))`) are explicit and kept. An owned type on its owner's table follows the owner, and a shared-type entity keeps the name it was given (`SharedTypeEntity<Dictionary<string, object>>("...")`), unless it is an implicit join entity named after its two types.
+
+The convention also finds foreign keys that EF Core finds by the name of the principal type: without a navigation to `Basket`, `BasketItem.BasketId` stays the foreign key of `Basket.Items`.
 
 The convention is registered in `ConfigureConventions`: the generated context overrides it, or, when your context overrides it, the copied override registers the convention as its first statement. It needs EF Core 7 or later; with older versions warning `RDCTX005` asks you to configure these names explicitly. Without a relational provider only discriminator values are restored.
 

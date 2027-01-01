@@ -152,6 +152,22 @@ public class AppDbContext : DbContext
 
 Once a context is marked, only marked contexts are generated in the default mode. See [configuration](https://github.com/ycherkes/ReadonlyDbContextGenerator/blob/main/docs/configuration.md) for other modes.
 
+## Assemble entities from several queries
+
+Generated entities are `init`-only by default. To fill an entity in parts from several queries, let all contexts or a single one keep the original setters and collection types:
+
+```csharp
+using ReadonlyDbContextGenerator;
+
+[GenerateReadOnly(Setters = ReadOnlyEntitySetters.Original, Collections = ReadOnlyEntityCollections.Original)]
+public class AppDbContext : DbContext
+{
+    // ...
+}
+```
+
+`SaveChanges` still throws. See [entities that can be changed in memory](https://github.com/ycherkes/ReadonlyDbContextGenerator/blob/main/docs/configuration.md#entities-that-can-be-changed-in-memory).
+
 ## Important limitations
 
 The generated model is an application-level safeguard, not a database security boundary or a guarantee of deep immutability.

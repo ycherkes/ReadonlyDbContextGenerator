@@ -61,7 +61,7 @@ Priority: **P0** gives a wrong EF model or broken build for common code. **P1** 
 | ID | P | Finding | Evidence | Planned in |
 |---|---|---|---|---|
 | R5 | P2 | Usings of nested namespace blocks keep their precedence by being placed in nested blocks of the generated namespace. When the generated namespace has fewer segments than there are nested blocks with usings (generated namespace `Generated`, entity in `namespace A { using X; namespace B { using Y; ... } }`), the outer levels share one block, and two imports there that contain the same type name make it ambiguous (CS0104). | *code* | Not yet planned: qualify copied type references semantically |
-| R3 | P1 | Generation is global. Since v0.7.0, contexts can be chosen with `[GenerateReadOnly]` and `ReadonlyDbContextGenerator_Mode`; without marked contexts every `DbContext` still gets a twin. The namespace is the common prefix of *all* contexts, entities and configurations, so adding an entity in another namespace renames every generated type. There is no way to configure the namespace, prefix or collection type. | *code* | Query model §8.3, §8.4 |
+| R3 | P1 | Generation is global. Since v0.7.0, contexts can be chosen with `[GenerateReadOnly]` and `ReadonlyDbContextGenerator_Mode`; without marked contexts every `DbContext` still gets a twin. The namespace is the common prefix of *all* contexts, entities and configurations, so adding an entity in another namespace renames every generated type. Since v0.8.0, setters and collection types can be configured for the project or a context. There is no way to configure the namespace or prefix. | *code* | Query model §8.3, §8.4 |
 
 ### 2.4 Entities in another assembly (supported since v0.4.0)
 
@@ -144,6 +144,7 @@ This limitation is described in the README. Entities in another assembly were li
 | TPH derived types referenced only from configuration (`HasValue<CardPayment>`) were not generated. Entity types named by Fluent API calls in contexts and configurations are now generated (A3). | v0.5.0 |
 | Members of entities from other assemblies were classified only by naming conventions. The optional EF model manifest (`ReadonlyDbContextGenerator.Design`) gives the generator the real mapping: fields, converted types, entity types (X2, classification part). | v0.6.0 |
 | Nested entity types with the same name in one namespace (`Sales.Item`, `Billing.Item`) got the same generated name, and generation failed with a duplicate source file name. The collision suffix now includes containing types (`ReadOnlyItem_Sample_Sales`); names that still coincide are numbered. | v0.2.9 |
+| Dogfooding on open-source projects: entities with source lost base classes from other assemblies; foreign keys found by the principal type name became shadow keys (`BasketId1`); the readonly context declared interfaces with `DbSet<T>` it cannot implement; array arguments of attributes on entities from other assemblies were not valid C#. | v0.8.0 |
 
 The improvements assessment recommended `#nullable enable` in every file. v0.2.9 emits `#nullable enable annotations`, and only where the original code has annotations enabled. The metadata EF needs is kept, without adding warnings to generated code.
 

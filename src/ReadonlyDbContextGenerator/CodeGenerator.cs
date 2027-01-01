@@ -30,6 +30,7 @@ internal static class CodeGenerator
             info = WithConfigurationsOfGeneratedContexts(info, analysis, manifests);
         }
 
+        var inputInfo = info;
         var discovery = DiscoverEntityTypes(info, analysis, manifests);
         info = discovery.Info;
         var (contextAndConfigurationSyntax, classifier, entityTypes) = (discovery.ContextAndConfigurationSyntax, discovery.Classifier, discovery.EntityTypes);
@@ -42,7 +43,8 @@ internal static class CodeGenerator
         // readonly configuration classes instead of the originals.
         var generatedTypeNames = CreateGeneratedTypeNames(entityTypes
             .Concat(info.DbContexts.Select(dbContext => (ITypeSymbol)dbContext.TypeSymbol))
-            .Concat(info.Configurations.Where(config => config.ConfigType != null).Select(config => (ITypeSymbol)config.ConfigType)));
+            .Concat(info.Configurations.Where(config => config.ConfigType != null).Select(config => (ITypeSymbol)config.ConfigType)),
+            discovery.BaseOnlyTypes);
 
         foreach (var dbContext in info.DbContexts)
         {
@@ -59,10 +61,15 @@ internal static class CodeGenerator
             }
         }
 
+        var shapes = EntityShapes.Create(info.Shape, info.DbContexts.Select(dbContext => dbContext.TypeSymbol).ToList(), entityTypes,
+            dbContext => EntityTypesOfContext(inputInfo, dbContext, analysis, manifests), context.ReportDiagnostic);
+
         // Which methods are copied to the readonly entities: those that copied code needs (see MemberTransferPlan).
         // Contexts and configurations are starting points too, e.g. `OrderStatus.FromValue` in HasConversion.
-        var transferPlan = MemberTransferPlan.Create(entityTypes, contextAndConfigurationSyntax, info.Compilation);
-        var collectionsKeepingTheirType = FindCollectionsKeepingTheirType(entityTypes, contextAndConfigurationSyntax, transferPlan, info.Compilation);
+        var transferPlan = MemberTransferPlan.Create(entityTypes, contextAndConfigurationSyntax, info.Compilation, type => shapes.Of(type).KeepsSetters);
+        var collectionsKeepingTheirType = shapes.AllKeepCollections
+            ? ImmutableHashSet<ISymbol>.Empty
+            : FindCollectionsKeepingTheirType(entityTypes, contextAndConfigurationSyntax, transferPlan, info.Compilation);
         foreach (var blocked in transferPlan.Blocked)
         {
             context.ReportDiagnostic(Diagnostic.Create(
@@ -83,10 +90,10 @@ internal static class CodeGenerator
         // that item and the others are still generated.
         var output = new IsolatedSourceOutput(context);
 
-        GenerateReadOnlyEntities(output, info, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier);
+        GenerateReadOnlyEntities(output, info, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier, shapes);
 
         // Entities from other assemblies have no source: their readonly counterparts are built from metadata.
-        var externalEmitter = new ExternalEntityEmitter(analysis, generatedTypeNames, classifier, commonNamespace, contextAndConfigurationSyntax, manifests);
+        var externalEmitter = new ExternalEntityEmitter(analysis, generatedTypeNames, classifier, commonNamespace, contextAndConfigurationSyntax, manifests, shapes);
         foreach (var externalType in entityTypes.OfType<INamedTypeSymbol>().Where(ExternalEntityEmitter.IsExternal))
         {
             output.TryAdd(EntityItem(externalType), Location.None, () =>
@@ -101,7 +108,7 @@ internal static class CodeGenerator
             output.TryAdd($"configuration '{config.ConfigType?.ToDisplayString()}'", config.SyntaxNode.Identifier.GetLocation(), () =>
             {
                 var readonlyEntityConfigTypeName = GetReadonlyTypeName(config.ConfigType, generatedTypeNames);
-                var configSyntax = ModifyEntityConfigSyntax(generatedTypeNames, config.SyntaxNode!, info.Compilation, commonNamespace, readonlyEntityConfigTypeName);
+                var configSyntax = ModifyEntityConfigSyntax(generatedTypeNames, config.SyntaxNode!, info.Compilation, commonNamespace, readonlyEntityConfigTypeName, shapes.Of(config.EntityType));
                 return [($"{GetSourceHintName(config.EntityType, readonlyEntityConfigTypeName)}.g.cs", configSyntax)];
             });
         }
@@ -131,18 +138,18 @@ internal static class CodeGenerator
         foreach (var dbContext in info.DbContexts)
         {
             output.TryAdd($"context '{dbContext.TypeSymbol.ToDisplayString()}'", dbContext.SyntaxNode.Identifier.GetLocation(),
-                () => GenerateDbContextSources(dbContext, info, commonNamespace, generatedTypeNames, storeNames));
+                () => GenerateDbContextSources(dbContext, info, commonNamespace, generatedTypeNames, storeNames, shapes.OfContext(dbContext.TypeSymbol)));
         }
     }
 
     private static IEnumerable<(string HintName, string Source)> GenerateDbContextSources(DbContextInfo dbContext, AggregatedInfo info,
-        string commonNamespace, Dictionary<ITypeSymbol, string> generatedTypeNames, StoreNamesConventionEmitter storeNames)
+        string commonNamespace, Dictionary<ITypeSymbol, string> generatedTypeNames, StoreNamesConventionEmitter storeNames, EntityShape shape)
     {
         var readonlyDbContextName = GetReadonlyTypeName(dbContext.TypeSymbol, generatedTypeNames);
         var queryableSets = GetQueryableSets(dbContext, generatedTypeNames);
         var registerConvention = storeNames != null;
 
-        var readOnlyDbContextCode = ModifyDbContextSyntax(dbContext, dbContext.SyntaxNode!, info.Compilation, commonNamespace, generatedTypeNames, queryableSets, registerConvention);
+        var readOnlyDbContextCode = ModifyDbContextSyntax(dbContext, dbContext.SyntaxNode!, info.Compilation, commonNamespace, generatedTypeNames, queryableSets, registerConvention, shape);
         var sources = new List<(string, string)>
         {
             ($"{readonlyDbContextName}.g.cs", readOnlyDbContextCode.NormalizeWhitespace(eol: Environment.NewLine).ToFullString())
@@ -153,7 +160,7 @@ internal static class CodeGenerator
         var otherDeclarations = GetOtherPartialDeclarations(dbContext.TypeSymbol, dbContext.SyntaxNode!);
         for (var i = 0; i < otherDeclarations.Count; i++)
         {
-            var partCode = GenerateDbContextPartSyntax(dbContext, otherDeclarations[i], info.Compilation, commonNamespace, generatedTypeNames, registerConvention);
+            var partCode = GenerateDbContextPartSyntax(dbContext, otherDeclarations[i], info.Compilation, commonNamespace, generatedTypeNames, registerConvention, shape);
             sources.Add(($"{readonlyDbContextName}.{i + 1}.g.cs", partCode.NormalizeWhitespace(eol: Environment.NewLine).ToFullString()));
         }
 
@@ -234,11 +241,25 @@ internal static class CodeGenerator
             classifier = classifier.WithEntities(info.Entities);
         }
 
-        return new EntityDiscovery(info, contextAndConfigurationSyntax, classifier, GetEntityTypes(info.Entities, classifier).ToList());
+        var entityTypes = GetEntityTypes(info.Entities, classifier, out var baseOnlyTypes);
+        return new EntityDiscovery(info, contextAndConfigurationSyntax, classifier, entityTypes, baseOnlyTypes);
     }
 
-    private sealed class EntityDiscovery(AggregatedInfo info, List<SyntaxNode> contextAndConfigurationSyntax, EntityClassifier classifier, List<ITypeSymbol> entityTypes)
+    /// <summary>The types that the readonly model of one context uses.</summary>
+    private static IEnumerable<ITypeSymbol> EntityTypesOfContext(AggregatedInfo info, INamedTypeSymbol context, GenerationAnalysis analysis, ModelManifestSet manifests)
     {
+        var contextManifests = manifests.ForContext(context);
+        var contextInfo = WithConfigurationsOfGeneratedContexts(
+            info.ForContext(info.DbContexts.First(dbContext => SymbolEqualityComparer.Default.Equals(dbContext.TypeSymbol, context))), analysis, contextManifests);
+        return DiscoverEntityTypes(contextInfo, analysis, contextManifests).EntityTypes;
+    }
+
+    private sealed class EntityDiscovery(AggregatedInfo info, List<SyntaxNode> contextAndConfigurationSyntax, EntityClassifier classifier, List<ITypeSymbol> entityTypes,
+        ISet<ITypeSymbol> baseOnlyTypes)
+    {
+        /// <summary>Classes from other assemblies that are generated only as base classes of entities.</summary>
+        public ISet<ITypeSymbol> BaseOnlyTypes { get; } = baseOnlyTypes;
+
         /// <summary>The input with the entity types that only the Fluent API or a model manifest names.</summary>
         public AggregatedInfo Info { get; } = info;
         public List<SyntaxNode> ContextAndConfigurationSyntax { get; } = contextAndConfigurationSyntax;
@@ -272,9 +293,11 @@ internal static class CodeGenerator
         }
     }
 
-    private static IEnumerable<ITypeSymbol> GetEntityTypes(IReadOnlyList<EntityInfo> entities, EntityClassifier classifier)
+    private static List<ITypeSymbol> GetEntityTypes(IReadOnlyList<EntityInfo> entities, EntityClassifier classifier, out ISet<ITypeSymbol> baseOnlyTypes)
     {
+        var result = new List<ITypeSymbol>();
         var discovered = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
+        var entityTypes = new HashSet<ITypeSymbol>(entities.Select(entity => entity.Type.OriginalDefinition), SymbolEqualityComparer.Default);
         var pending = new Queue<ITypeSymbol>(entities.Select(entity => entity.Type));
         while (pending.Count > 0)
         {
@@ -282,31 +305,55 @@ internal static class CodeGenerator
             if (!discovered.Add(type))
                 continue;
 
-            yield return type;
+            result.Add(type);
             foreach (var property in type.GetMembers().OfType<IPropertySymbol>())
             {
                 var (target, _) = GetNavigationTargetType(property.Type);
                 if (target != null && classifier.IsEntityType(target))
+                {
+                    entityTypes.Add(target.OriginalDefinition);
                     pending.Enqueue(target);
+                }
             }
 
             if (type is INamedTypeSymbol namedType)
             {
-                // Base classes from other assemblies are built from metadata for entities from other assemblies;
-                // an entity with source keeps only base classes with source.
-                var baseIsGenerated = ExternalEntityEmitter.IsExternal(namedType)
-                    ? classifier.IsGeneratedBaseType(namedType.BaseType)
-                    : namedType.BaseType != null && SyntaxHelper.FindEntityClassOrInterface(namedType.BaseType) != null;
-                if (baseIsGenerated)
+                // Base classes from other assemblies (AggregateRoot<TId> of a shared kernel) hold stored members such as
+                // the key: they are built from metadata.
+                if (classifier.IsGeneratedBaseType(namedType.BaseType)
+                    && (!ExternalEntityEmitter.IsExternal(namedType.BaseType)
+                        || (ExternalEntityEmitter.IsExternal(namedType) && entityTypes.Contains(namedType))
+                        || HasInstanceData(namedType.BaseType)))
                     pending.Enqueue(namedType.BaseType);
                 foreach (var interfaceType in namedType.Interfaces)
                     if (SyntaxHelper.FindEntityClassOrInterface(interfaceType) != null)
                         pending.Enqueue(interfaceType);
             }
         }
+
+        baseOnlyTypes = new HashSet<ITypeSymbol>(
+            result.Where(type => ExternalEntityEmitter.IsExternal(type) && !entityTypes.Contains(type)), SymbolEqualityComparer.Default);
+        return result;
     }
 
-    private static Dictionary<ITypeSymbol, string> CreateGeneratedTypeNames(IEnumerable<ITypeSymbol> types)
+    /// <summary>
+    /// Whether the class or one of its base classes has properties or fields. A base class with behaviour only
+    /// (<c>ValidatableObject.Validate()</c>) has nothing to read, and code that uses it keeps working with the original.
+    /// </summary>
+    private static bool HasInstanceData(ITypeSymbol type)
+    {
+        for (; type != null && type.SpecialType != SpecialType.System_Object; type = type.BaseType)
+        {
+            if (type.GetMembers().Any(member => member is IPropertySymbol { IsStatic: false } or IFieldSymbol { IsStatic: false }))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static Dictionary<ITypeSymbol, string> CreateGeneratedTypeNames(IEnumerable<ITypeSymbol> types, ISet<ITypeSymbol> baseOnlyTypes)
     {
         var distinctTypes = types
             .Where(type => type != null)
@@ -321,13 +368,22 @@ internal static class CodeGenerator
             .Select(group => group.Key)
             .ToImmutableHashSet(StringComparer.Ordinal);
 
+        // An entity often has the name of its base class in another assembly (Infrastructure.Order : Core.Order). Only the
+        // base class then gets the suffix, so the entity keeps its plain name.
+        var namesOfOneEntity = distinctTypes
+            .Where(type => !baseOnlyTypes.Contains(type))
+            .GroupBy(type => type.Name, StringComparer.Ordinal)
+            .Where(group => group.Count() == 1)
+            .Select(group => group.Key)
+            .ToImmutableHashSet(StringComparer.Ordinal);
+
         var result = new Dictionary<ITypeSymbol, string>(SymbolEqualityComparer.Default);
         foreach (var type in distinctTypes)
         {
             // The suffix names where the type is declared: its namespace and, for nested types, the types
             // that contain it (Sample.Sales.Item -> ReadOnlyItem_Sample_Sales), so that nested types with the
             // same name in one namespace do not collide.
-            var suffix = duplicateNames.Contains(type.Name)
+            var suffix = duplicateNames.Contains(type.Name) && (baseOnlyTypes.Contains(type) || !namesOfOneEntity.Contains(type.Name))
                 ? $"_{GetNamespaceIdentifier(type.ContainingNamespace)}{GetContainingTypesIdentifier(type)}"
                 : string.Empty;
             result[type] = $"ReadOnly{type.Name}{suffix}";
@@ -445,7 +501,7 @@ internal static class CodeGenerator
 
     private static void GenerateReadOnlyEntities(IsolatedSourceOutput output, AggregatedInfo info, string commonNamespace,
         Dictionary<ITypeSymbol, string> generatedTypeNames, MemberTransferPlan transferPlan, ISet<ISymbol> collectionsKeepingTheirType,
-        EntityClassifier classifier)
+        EntityClassifier classifier, EntityShapes shapes)
     {
         var processedEntities = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
         var additionalEntitiesToProcess = new List<EntityInfo>();
@@ -476,7 +532,7 @@ internal static class CodeGenerator
                         SyntaxNode = declaration
                     };
                     var readonlyFileName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
-                    var readOnlyEntityCode = ModifyEntitySyntax(declarationInfo, declaration, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier);
+                    var readOnlyEntityCode = ModifyEntitySyntax(declarationInfo, declaration, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier, shapes.Of(entity.Type));
                     var sourceHint = GetSourceHintName(entity.Type, readonlyFileName);
                     if (declarations.Length > 1)
                     {
@@ -506,7 +562,7 @@ internal static class CodeGenerator
                     output.TryAdd(EntityItem(entity.Type), GetIdentifierLocation(entity.SyntaxNode), () =>
                     {
                         var readonlyFileName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
-                        var readOnlyEntityCode = ModifyEntitySyntax(entity, entity.SyntaxNode!, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier);
+                        var readOnlyEntityCode = ModifyEntitySyntax(entity, entity.SyntaxNode!, processedEntities, info.Entities, additionalEntitiesToProcess, info.Compilation, commonNamespace, generatedTypeNames, transferPlan, collectionsKeepingTheirType, classifier, shapes.Of(entity.Type));
                         return [($"{GetSourceHintName(entity.Type, readonlyFileName)}.g.cs", readOnlyEntityCode)];
                     });
                 }
@@ -708,10 +764,27 @@ internal static class CodeGenerator
     /// constructor initializer (<c>base(...)</c>, <c>this(...)</c>) does not receive it.
     /// </summary>
     private static ConstructorDeclarationSyntax TransferConstructor(ConstructorDeclarationSyntax constructor, INamedTypeSymbol entityType,
-        PropertyInitializerRewriter rewriter, SemanticModel semanticModel, MemberTransferPlan transferPlan, string readonlyClassName)
+        PropertyInitializerRewriter rewriter, SemanticModel semanticModel, MemberTransferPlan transferPlan, string readonlyClassName,
+        IReadOnlyDictionary<ITypeSymbol, string> generatedTypeNames)
     {
         var rewritten = ((ConstructorDeclarationSyntax)rewriter.Visit(constructor))
             .WithIdentifier(SyntaxFactory.Identifier(readonlyClassName).WithTriviaFrom(constructor.Identifier));
+        var constructorSymbol = semanticModel.GetDeclaredSymbol(constructor);
+
+        // The readonly counterpart of a base class from another assembly has only a parameterless constructor: properties
+        // that base(id) sets are assigned first instead (see IsTransferableConstructor).
+        var baseAssignments = new List<StatementSyntax>();
+        if (constructorSymbol != null && CallsMissingBaseConstructor(constructorSymbol, generatedTypeNames, out var baseArguments))
+        {
+            rewritten = rewritten.WithInitializer(null);
+            foreach (var parameter in constructorSymbol.Parameters.Where(ReferencedParameters(baseArguments, semanticModel).Contains))
+            {
+                if (FindBindableProperty(entityType, parameter) is { } property && IsAssignableInConstructor(property, entityType))
+                {
+                    baseAssignments.Add(SyntaxFactory.ParseStatement($"this.{EscapeIdentifier(property.Name)} = {EscapeIdentifier(parameter.Name)};"));
+                }
+            }
+        }
 
         IReadOnlyList<SyntaxNode> originalStatements = constructor.Body != null
             ? constructor.Body.Statements
@@ -740,7 +813,6 @@ internal static class CodeGenerator
                 : (StatementSyntax)rewriter.Visit(statement))
             .ToList();
 
-        var constructorSymbol = semanticModel.GetDeclaredSymbol(constructor);
         if (constructorSymbol != null && removedStatements.Count > 0)
         {
             var passedToInitializer = ReferencedParameters(constructor.Initializer, semanticModel);
@@ -759,7 +831,61 @@ internal static class CodeGenerator
         return rewritten
             .WithExpressionBody(null)
             .WithSemicolonToken(default)
-            .WithBody(SyntaxFactory.Block(statements));
+            .WithBody(SyntaxFactory.Block(baseAssignments.Concat(statements)));
+    }
+
+    /// <summary>
+    /// Whether the constructor passes arguments to a constructor of a base class from another assembly, which its readonly
+    /// counterpart (built from metadata) does not have.
+    /// </summary>
+    private static bool CallsMissingBaseConstructor(IMethodSymbol constructor, IReadOnlyDictionary<ITypeSymbol, string> generatedTypeNames,
+        out ConstructorInitializerSyntax baseArguments)
+    {
+        baseArguments = (constructor.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() as ConstructorDeclarationSyntax)?.Initializer;
+        return baseArguments != null
+               && baseArguments.IsKind(SyntaxKind.BaseConstructorInitializer)
+               && baseArguments.ArgumentList.Arguments.Count > 0
+               && constructor.ContainingType.BaseType is { } baseType
+               && ExternalEntityEmitter.IsExternal(baseType)
+               && generatedTypeNames.ContainsKey(baseType.OriginalDefinition);
+    }
+
+    /// <summary>
+    /// Whether the readonly entity can have this constructor. EF Core binds constructor parameters to properties and does
+    /// not set these properties again, so when <c>base(id)</c> sets a property that only the base class can set, keeping
+    /// the constructor without the call would silently lose the value: EF Core must use another constructor.
+    /// </summary>
+    private static bool IsTransferableConstructor(IMethodSymbol constructor, Compilation compilation, IReadOnlyDictionary<ITypeSymbol, string> generatedTypeNames)
+    {
+        if (constructor.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is not ConstructorDeclarationSyntax { Initializer: { } initializer })
+        {
+            return true;
+        }
+
+        var semanticModel = compilation.GetSemanticModel(initializer.SyntaxTree);
+        if (initializer.IsKind(SyntaxKind.ThisConstructorInitializer))
+        {
+            return semanticModel.GetSymbolInfo(initializer).Symbol is not IMethodSymbol target
+                   || SymbolEqualityComparer.Default.Equals(target, constructor)
+                   || IsTransferableConstructor(target, compilation, generatedTypeNames);
+        }
+
+        return !CallsMissingBaseConstructor(constructor, generatedTypeNames, out _)
+               || constructor.Parameters
+                   .Where(ReferencedParameters(initializer, semanticModel).Contains)
+                   .Select(parameter => FindBindableProperty(constructor.ContainingType, parameter))
+                   .All(property => property == null || IsAssignableInConstructor(property, constructor.ContainingType));
+    }
+
+    /// <summary>
+    /// Whether a parameterless constructor takes the place of this constructor, which is not copied: EF Core needs one
+    /// when the entity does not declare it. Only the first constructor that is not copied is replaced.
+    /// </summary>
+    private static bool NeedsParameterlessConstructor(IMethodSymbol removed, Compilation compilation, IReadOnlyDictionary<ITypeSymbol, string> generatedTypeNames)
+    {
+        var constructors = removed.ContainingType.InstanceConstructors.Where(constructor => !constructor.IsImplicitlyDeclared).ToList();
+        return constructors.All(constructor => constructor.Parameters.Length > 0)
+               && SymbolEqualityComparer.Default.Equals(removed, constructors.First(constructor => !IsTransferableConstructor(constructor, compilation, generatedTypeNames)));
     }
 
     private static bool IsInsideLambdaOrLocalFunction(IOperation operation)
@@ -985,7 +1111,8 @@ internal static class CodeGenerator
         Dictionary<ITypeSymbol, string> generatedTypeNames,
         MemberTransferPlan transferPlan,
         ISet<ISymbol> collectionsKeepingTheirType,
-        EntityClassifier classifier)
+        EntityClassifier classifier,
+        EntityShape shape)
     {
 
         processedEntities.Add(entity.Type.OriginalDefinition);
@@ -993,7 +1120,8 @@ internal static class CodeGenerator
         var rewriter = new PropertyInitializerRewriter(generatedTypeNames, sm, transferPlan);
         var readonlyClassName = GetReadonlyTypeName(entity.Type, generatedTypeNames);
 
-        // Convert properties to init-only and navigation properties to IReadOnlyCollection<ReadOnlyEntity>
+        // Convert properties to init-only and navigation properties to IReadOnlyCollection<ReadOnlyEntity>, unless the
+        // project keeps the original setters or collections (EntityShape).
         var modifiedMembers = entitySyntax.Members
             .Select(member =>
             {
@@ -1034,7 +1162,14 @@ internal static class CodeGenerator
 
                 if (member is ConstructorDeclarationSyntax constructor)
                 {
-                    return TransferConstructor(constructor, (INamedTypeSymbol)entity.Type.OriginalDefinition, rewriter, sm, transferPlan, readonlyClassName);
+                    if (sm.GetDeclaredSymbol(constructor) is { } constructorSymbol && !IsTransferableConstructor(constructorSymbol, compilation, generatedTypeNames))
+                    {
+                        return NeedsParameterlessConstructor(constructorSymbol, compilation, generatedTypeNames)
+                            ? SyntaxFactory.ParseMemberDeclaration($"{(entity.Type.IsSealed ? "private" : "protected")} {readonlyClassName}() {{ }}")
+                            : null;
+                    }
+
+                    return TransferConstructor(constructor, (INamedTypeSymbol)entity.Type.OriginalDefinition, rewriter, sm, transferPlan, readonlyClassName, generatedTypeNames);
                 }
 
                 if (member is PropertyDeclarationSyntax prop)
@@ -1086,7 +1221,8 @@ internal static class CodeGenerator
                         // produces converts to it. `ISet<Line> Lines => _set` would otherwise not compile (CS0266);
                         // such properties keep their original collection type with the element type rewritten.
                         if (!isCollection
-                            || CanExposeAsReadOnlyCollection((PropertyDeclarationSyntax)member, sm)
+                            || !shape.KeepsCollections
+                            && CanExposeAsReadOnlyCollection((PropertyDeclarationSyntax)member, sm)
                             && (declaredSymbol == null || !collectionsKeepingTheirType.Contains(declaredSymbol.OriginalDefinition)))
                         {
                             prop = prop.WithType(newTypeSyntax);
@@ -1105,7 +1241,7 @@ internal static class CodeGenerator
                     // Handle scalar properties and make them init-only
                     var setAccessor = prop.AccessorList?.Accessors.FirstOrDefault(a => a.Kind() == SyntaxKind.SetAccessorDeclaration);
 
-                    if (setAccessor != null)
+                    if (setAccessor != null && !shape.KeepsSetters && !EntityClassifier.OverridesPropertyOfKeptBase(declaredSymbol))
                     {
                         var initAccessor = SyntaxFactory.AccessorDeclaration(SyntaxKind.InitAccessorDeclaration)
                             .WithModifiers(setAccessor.Modifiers)
@@ -1178,6 +1314,14 @@ internal static class CodeGenerator
                     && generatedTypeNames.ContainsKey(externalBase.OriginalDefinition))
                 {
                     // A base class from another assembly (a shared kernel's Entity<TId>), built from metadata.
+                    baseClassList.Add(SyntaxFactory.SimpleBaseType(
+                        ((TypeSyntax)new TypeReferenceRewriter(generatedTypeNames, sm).Visit(type.Type)).WithoutTrivia()));
+                    continue;
+                }
+
+                // A framework base class (IdentityUser) stays as it is: its properties are mapped columns.
+                if (referencedEntityClassOrInterface == null && EntityClassifier.IsKeptBaseType(typeInfo.Type))
+                {
                     baseClassList.Add(SyntaxFactory.SimpleBaseType(
                         ((TypeSyntax)new TypeReferenceRewriter(generatedTypeNames, sm).Visit(type.Type)).WithoutTrivia()));
                     continue;
@@ -1561,7 +1705,8 @@ internal static class CodeGenerator
             : SyntaxFactory.IdentifierName(readonlyName).WithTriviaFrom(receiver);
     }
 
-    private sealed class TypeReferenceRewriter(IReadOnlyDictionary<ITypeSymbol, string> typeNames, SemanticModel model) : CSharpSyntaxRewriter
+    private sealed class TypeReferenceRewriter(IReadOnlyDictionary<ITypeSymbol, string> typeNames, SemanticModel model,
+        bool keepsCollections = false) : CSharpSyntaxRewriter
     {
         public override SyntaxNode VisitIdentifierName(IdentifierNameSyntax node)
         {
@@ -1648,7 +1793,7 @@ internal static class CodeGenerator
             }
 
             // Special handling: ValueComparer<List<ReadOnlyX>> should align with generated IReadOnlyCollection properties.
-            if (node.Identifier.Text == "ValueComparer" && node.TypeArgumentList.Arguments.Count == 1)
+            if (!keepsCollections && node.Identifier.Text == "ValueComparer" && node.TypeArgumentList.Arguments.Count == 1)
             {
                 if (node.TypeArgumentList.Arguments[0] is GenericNameSyntax { Identifier.Text: "List" or "IList" or "ICollection" or "IEnumerable" } listArg
                     && listArg.TypeArgumentList.Arguments.Count == 1)
@@ -1709,21 +1854,20 @@ internal static class CodeGenerator
     private static CompilationUnitSyntax ModifyDbContextSyntax(DbContextInfo dbContext,
         ClassDeclarationSyntax dbContextSyntax, Compilation compilation, string commonNamespace,
         IReadOnlyDictionary<ITypeSymbol, string> types,
-        IReadOnlyList<QueryableSet> queryableSets, bool registerConvention)
+        IReadOnlyList<QueryableSet> queryableSets, bool registerConvention, EntityShape shape)
     {
         // Add the IReadOnlyDbContext interface to the BaseList
-        var baseList = dbContextSyntax.BaseList ?? SyntaxFactory.BaseList();
+        var sm = compilation.GetSemanticModel(dbContextSyntax.SyntaxTree);
+        var baseList = GetContextBaseList(dbContext, dbContextSyntax, sm, types) ?? SyntaxFactory.BaseList();
         var readonlyDbContextIdentifier = GetReadonlyTypeName(dbContext.TypeSymbol, types);
         var readonlyDbContextInterfaceName = $"I{readonlyDbContextIdentifier}";
         var newBaseList = baseList.AddTypes(SyntaxFactory.SimpleBaseType(SyntaxFactory.ParseTypeName($"I{readonlyDbContextIdentifier}")));
 
-        var sm = compilation.GetSemanticModel(dbContextSyntax.SyntaxTree);
-
-        var typeReferenceRewriter = new TypeReferenceRewriter(types, sm);
+        var typeReferenceRewriter = new TypeReferenceRewriter(types, sm, shape.KeepsCollections);
 
         var newDbContextSyntax = WithoutGenerateReadOnlyAttribute(dbContextSyntax, (ClassDeclarationSyntax)typeReferenceRewriter.Visit(dbContextSyntax), sm);
 
-        var withoutSaveMethods = GetCopiedContextMembers(dbContext, newDbContextSyntax, registerConvention);
+        var withoutSaveMethods = GetCopiedContextMembers(dbContext, dbContextSyntax, newDbContextSyntax, sm, types, registerConvention);
 
         var newMethods = ReadonlyDbContextMethods;
 
@@ -1759,6 +1903,126 @@ internal static class CodeGenerator
             .AddMembers(namespaceDeclaration);
 
         return WithNullableContext(compilationUnit, dbContextSyntax, sm);
+    }
+
+    /// <summary>
+    /// The base types of the original context that its readonly counterpart keeps; null when none is left. Interfaces it
+    /// cannot implement are left out: with <c>DbSet&lt;Order&gt; Orders { get; }</c>, <c>IApplicationDbContext</c> is a
+    /// contract about the original entities, and <c>IReadOnlyXDbContext</c> takes its place. The type arguments of an
+    /// ASP.NET Core Identity context are the readonly entities, otherwise the model would map both to the same table.
+    /// </summary>
+    private static BaseListSyntax GetContextBaseList(DbContextInfo dbContext, ClassDeclarationSyntax declaration, SemanticModel semanticModel,
+        IReadOnlyDictionary<ITypeSymbol, string> types)
+    {
+        if (declaration.BaseList == null)
+        {
+            return null;
+        }
+
+        var kept = new List<BaseTypeSyntax>();
+        foreach (var baseType in declaration.BaseList.Types)
+        {
+            var symbol = semanticModel.GetTypeInfo(baseType.Type).Type as INamedTypeSymbol;
+            if (symbol is { TypeKind: TypeKind.Interface }
+                && symbol.AllInterfaces.Add(symbol).Any(contract => !CanReadonlyContextImplement(dbContext, contract, types)))
+            {
+                continue;
+            }
+
+            kept.Add(IsIdentityContextOfReadonlyEntities(symbol, types)
+                ? baseType.WithType((TypeSyntax)new TypeReferenceRewriter(types, semanticModel).Visit(baseType.Type))
+                : baseType);
+        }
+
+        return kept.Count == 0 ? null : declaration.BaseList.WithTypes(SyntaxFactory.SeparatedList(kept));
+    }
+
+    /// <summary>
+    /// <c>IdentityDbContext&lt;AppUser&gt;</c> where the readonly <c>AppUser</c> keeps the <c>IdentityUser</c> base class that
+    /// the constraint of the type parameter asks for.
+    /// </summary>
+    private static bool IsIdentityContextOfReadonlyEntities(INamedTypeSymbol type, IReadOnlyDictionary<ITypeSymbol, string> types) =>
+        type is { TypeKind: TypeKind.Class, IsGenericType: true }
+        && type.ContainingNamespace?.ToDisplayString() == "Microsoft.AspNetCore.Identity.EntityFrameworkCore"
+        && type.TypeArguments.Where(argument => types.ContainsKey(argument.OriginalDefinition)).All(HasKeptBaseType);
+
+    private static bool HasKeptBaseType(ITypeSymbol type)
+    {
+        for (var baseType = type.BaseType; baseType != null; baseType = baseType.BaseType)
+        {
+            if (EntityClassifier.IsKeptBaseType(baseType))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static IEnumerable<INamedTypeSymbol> ExplicitlyImplementedInterfaces(ISymbol member) => member switch
+    {
+        IPropertySymbol property => property.ExplicitInterfaceImplementations.Select(implemented => implemented.ContainingType),
+        IMethodSymbol method => method.ExplicitInterfaceImplementations.Select(implemented => implemented.ContainingType),
+        IEventSymbol @event => @event.ExplicitInterfaceImplementations.Select(implemented => implemented.ContainingType),
+        _ => []
+    };
+
+    /// <summary>Whether a base type that the readonly context keeps brings in the interface.</summary>
+    private static bool IsImplementedByReadonlyContext(DbContextInfo dbContext, INamedTypeSymbol contract, IReadOnlyDictionary<ITypeSymbol, string> types)
+    {
+        var type = dbContext.TypeSymbol;
+        return type.BaseType?.AllInterfaces.Contains(contract, SymbolEqualityComparer.Default) == true
+               || type.Interfaces
+                   .Select(declared => declared.AllInterfaces.Add(declared))
+                   .Where(contracts => contracts.All(candidate => CanReadonlyContextImplement(dbContext, candidate, types)))
+                   .Any(contracts => contracts.Contains(contract, SymbolEqualityComparer.Default));
+    }
+
+    /// <summary>
+    /// Whether the members of the original context that implement the interface still do in the readonly context: their
+    /// signatures name no type that is replaced by a readonly one, and they are copied.
+    /// </summary>
+    private static bool CanReadonlyContextImplement(DbContextInfo dbContext, INamedTypeSymbol contract, IReadOnlyDictionary<ITypeSymbol, string> types)
+    {
+        foreach (var member in contract.GetMembers().Where(member => member is not IMethodSymbol { AssociatedSymbol: not null }))
+        {
+            var mentionsReplacedType = member switch
+            {
+                IPropertySymbol property => Mentions(property.Type) || property.Parameters.Any(parameter => Mentions(parameter.Type)),
+                IMethodSymbol method => Mentions(method.ReturnType)
+                                        || method.Parameters.Any(parameter => Mentions(parameter.Type))
+                                        || method.TypeParameters.Any(parameter => parameter.ConstraintTypes.Any(Mentions)),
+                IEventSymbol @event => Mentions(@event.Type),
+                _ => false
+            };
+            if (mentionsReplacedType)
+            {
+                return false;
+            }
+
+            var isCopied = dbContext.TypeSymbol.FindImplementationForInterfaceMember(member) switch
+            {
+                // DbSets of entities without a readonly counterpart (RDCTX001).
+                IPropertySymbol property => dbContext.ExternalEntities.All(external => external.DbSetProperty != property.Name),
+                // The overloads of DbContext are overridden in the readonly context, others are left out.
+                IMethodSymbol { Name: "SaveChanges" or "SaveChangesAsync" } method =>
+                    method.IsOverride || !SymbolEqualityComparer.Default.Equals(method.ContainingType, dbContext.TypeSymbol),
+                _ => true
+            };
+            if (!isCopied)
+            {
+                return false;
+            }
+        }
+
+        return true;
+
+        bool Mentions(ITypeSymbol type) => type switch
+        {
+            IArrayTypeSymbol array => Mentions(array.ElementType),
+            INamedTypeSymbol named => types.ContainsKey(named.OriginalDefinition) || named.TypeArguments.Any(Mentions),
+            _ => false
+        };
     }
 
     /// <summary>
@@ -1798,15 +2062,16 @@ internal static class CodeGenerator
     /// </summary>
     private static CompilationUnitSyntax GenerateDbContextPartSyntax(DbContextInfo dbContext,
         ClassDeclarationSyntax declaration, Compilation compilation, string commonNamespace,
-        IReadOnlyDictionary<ITypeSymbol, string> types, bool registerConvention)
+        IReadOnlyDictionary<ITypeSymbol, string> types, bool registerConvention, EntityShape shape)
     {
         var semanticModel = compilation.GetSemanticModel(declaration.SyntaxTree);
-        var rewriter = new TypeReferenceRewriter(types, semanticModel);
+        var rewriter = new TypeReferenceRewriter(types, semanticModel, shape.KeepsCollections);
         var rewritten = WithoutGenerateReadOnlyAttribute(declaration, (ClassDeclarationSyntax)rewriter.Visit(declaration), semanticModel);
 
         var part = AddPartialKeyword(rewritten)
             .WithIdentifier(SyntaxFactory.Identifier(GetReadonlyTypeName(dbContext.TypeSymbol, types)))
-            .WithMembers(SyntaxFactory.List(GetCopiedContextMembers(dbContext, rewritten, registerConvention)));
+            .WithBaseList(GetContextBaseList(dbContext, declaration, semanticModel, types))
+            .WithMembers(SyntaxFactory.List(GetCopiedContextMembers(dbContext, declaration, rewritten, semanticModel, types, registerConvention)));
 
         var namespaceDeclaration = CreateGeneratedNamespace(commonNamespace, GetNamespaceScopedUsingLevels(declaration, semanticModel), part);
 
@@ -1978,6 +2243,21 @@ internal static class CodeGenerator
     /// Copying it along with the (re-sorted) usings would place it at an arbitrary point of the generated
     /// file; the nullable context is set explicitly by <see cref="WithNullableContext"/> instead.
     /// </summary>
+    /// <summary>
+    /// Removes <c>#region</c> and <c>#if</c> directives with their counterparts. They are trivia of the members around them,
+    /// so a member that is not copied takes one half of the pair with it. The code of the active branch is kept.
+    /// </summary>
+    private sealed class PairedDirectiveRemover : CSharpSyntaxRewriter
+    {
+        public override SyntaxTrivia VisitTrivia(SyntaxTrivia trivia) => trivia.Kind() switch
+        {
+            SyntaxKind.RegionDirectiveTrivia or SyntaxKind.EndRegionDirectiveTrivia
+                or SyntaxKind.IfDirectiveTrivia or SyntaxKind.ElifDirectiveTrivia or SyntaxKind.ElseDirectiveTrivia
+                or SyntaxKind.EndIfDirectiveTrivia or SyntaxKind.DisabledTextTrivia => default,
+            _ => base.VisitTrivia(trivia)
+        };
+    }
+
     private static UsingDirectiveSyntax WithoutNullableDirectives(UsingDirectiveSyntax directive)
     {
         var trivia = directive.GetLeadingTrivia();
@@ -1994,6 +2274,8 @@ internal static class CodeGenerator
     /// </summary>
     private static CompilationUnitSyntax WithNullableContext(CompilationUnitSyntax compilationUnit, SyntaxNode originalDeclaration, SemanticModel semanticModel)
     {
+        compilationUnit = (CompilationUnitSyntax)new PairedDirectiveRemover().Visit(compilationUnit);
+
         static bool AnnotationsEnabled(SemanticModel model, int position) =>
             (model.GetNullableContext(position) & NullableContext.AnnotationsEnabled) != 0;
 
@@ -2045,11 +2327,17 @@ internal static class CodeGenerator
     /// everything except the SaveChanges overloads (replaced by throwing ones) and DbSets of external entities.
     /// A copied <c>ConfigureConventions</c> override registers the store names convention (<see cref="StoreNamesConventionEmitter"/>).
     /// </summary>
-    private static IEnumerable<MemberDeclarationSyntax> GetCopiedContextMembers(DbContextInfo dbContext, ClassDeclarationSyntax declaration, bool registerConvention)
+    private static IEnumerable<MemberDeclarationSyntax> GetCopiedContextMembers(DbContextInfo dbContext, ClassDeclarationSyntax original,
+        ClassDeclarationSyntax declaration, SemanticModel semanticModel, IReadOnlyDictionary<ITypeSymbol, string> types, bool registerConvention)
     {
+        // Explicit implementations of interfaces that the readonly context does not implement go with the interface.
+        var members = declaration.Members
+            .Where((_, index) => index >= original.Members.Count
+                || !ExplicitlyImplementedInterfaces(semanticModel.GetDeclaredSymbol(original.Members[index]))
+                    .Any(contract => !IsImplementedByReadonlyContext(dbContext, contract, types)));
         var externalDbSetNames = new HashSet<string>(dbContext.ExternalEntities.Select(e => e.DbSetProperty), StringComparer.Ordinal);
 
-        return declaration.Members
+        return members
             .Where(member => member is not MethodDeclarationSyntax { Identifier.Text: "SaveChanges" or "SaveChangesAsync" })
             .Where(member => member is not PropertyDeclarationSyntax prop || !externalDbSetNames.Contains(prop.Identifier.ValueText))
             .Select(member => registerConvention ? StoreNamesConventionEmitter.WithRegistration(member) : member);
@@ -2157,12 +2445,12 @@ internal static class CodeGenerator
     }
 
     private static string ModifyEntityConfigSyntax(IReadOnlyDictionary<ITypeSymbol, string> typeNames,
-        ClassDeclarationSyntax configSyntax, Compilation compilation, string commonNamespace, string readonlyEntityConfigTypeName)
+        ClassDeclarationSyntax configSyntax, Compilation compilation, string commonNamespace, string readonlyEntityConfigTypeName, EntityShape shape)
     {
         var newIdentifier = SyntaxFactory.Identifier(readonlyEntityConfigTypeName);
         var sm = compilation.GetSemanticModel(configSyntax.SyntaxTree);
 
-        var typeReferenceRewriter = new TypeReferenceRewriter(typeNames, sm);
+        var typeReferenceRewriter = new TypeReferenceRewriter(typeNames, sm, shape.KeepsCollections);
 
         var newConfigSyntax = (ClassDeclarationSyntax)typeReferenceRewriter.Visit(configSyntax);
 

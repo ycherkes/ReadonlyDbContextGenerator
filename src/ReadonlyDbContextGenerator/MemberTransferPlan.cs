@@ -2,6 +2,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Operations;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -37,9 +38,12 @@ internal sealed class MemberTransferPlan
 
     private readonly HashSet<ITypeSymbol> _types;
     private readonly HashSet<IMethodSymbol> _transferred;
+    private readonly Func<ITypeSymbol, bool> _keepsSetters;
 
-    private MemberTransferPlan(HashSet<ITypeSymbol> types, HashSet<IMethodSymbol> transferred, IReadOnlyList<BlockedMember> blocked)
+    private MemberTransferPlan(HashSet<ITypeSymbol> types, HashSet<IMethodSymbol> transferred, IReadOnlyList<BlockedMember> blocked,
+        Func<ITypeSymbol, bool> keepsSetters)
     {
+        _keepsSetters = keepsSetters;
         _types = types;
         _transferred = transferred;
         Blocked = blocked;
@@ -73,10 +77,11 @@ internal sealed class MemberTransferPlan
 
     /// <summary>
     /// Whether the readonly copy of <paramref name="property"/> has an <c>init</c> accessor where the original has a
-    /// setter. Such a property can only be assigned on <c>this</c>, directly in a constructor or init accessor.
+    /// setter (not when setters are kept, see <see cref="EntityShape"/>). Such a property can only be assigned on <c>this</c>, directly in a constructor or init accessor.
     /// </summary>
     public bool BecomesInitOnly(IPropertySymbol property) =>
         property is { IsStatic: false, SetMethod: { IsInitOnly: false } }
+        && !_keepsSetters(property.ContainingType)
         && _types.Contains(property.ContainingType.OriginalDefinition);
 
     /// <summary>
@@ -95,7 +100,7 @@ internal sealed class MemberTransferPlan
                 IMethodSymbol { IsImplicitlyDeclared: true } => true,
                 IMethodSymbol method => _types.Contains(method.ContainingType.OriginalDefinition) && IsTransferred(method),
                 IPropertySymbol property => _types.Contains(property.ContainingType.OriginalDefinition)
-                                            && member is IPropertySymbol { SetMethod: null or { IsInitOnly: true } },
+                                            && (_keepsSetters(property.ContainingType) || member is IPropertySymbol { SetMethod: null or { IsInitOnly: true } }),
                 IEventSymbol @event => _types.Contains(@event.ContainingType.OriginalDefinition),
                 _ => false
             };
@@ -126,10 +131,11 @@ internal sealed class MemberTransferPlan
         public Location Location { get; } = location;
     }
 
-    public static MemberTransferPlan Create(IEnumerable<ITypeSymbol> generatedTypes, IEnumerable<SyntaxNode> additionalRoots, Compilation compilation)
+    public static MemberTransferPlan Create(IEnumerable<ITypeSymbol> generatedTypes, IEnumerable<SyntaxNode> additionalRoots, Compilation compilation,
+        Func<ITypeSymbol, bool> keepsSetters)
     {
         var types = new HashSet<ITypeSymbol>(generatedTypes.Select(type => type.OriginalDefinition), SymbolEqualityComparer.Default);
-        var analysis = new Analysis(types, compilation);
+        var analysis = new Analysis(types, compilation, keepsSetters);
 
         var roots = new List<(ISymbol Member, SyntaxNode Syntax)>();
         var externalContracts = new List<List<IMethodSymbol>>();
@@ -219,7 +225,7 @@ internal sealed class MemberTransferPlan
             }
         }
 
-        // Methods that assign properties are blocked, and so is everything that depends on them, transitively.
+        // Methods that assign properties whose setters become init are blocked, and so is everything that depends on them, transitively.
         var dependents = new Dictionary<IMethodSymbol, List<IMethodSymbol>>(SymbolEqualityComparer.Default);
         foreach (var pair in dependencies)
         {
@@ -270,7 +276,7 @@ internal sealed class MemberTransferPlan
         }
 
         var transferred = new HashSet<IMethodSymbol>(candidates.Where(method => !blockedBy.ContainsKey(method)), SymbolEqualityComparer.Default);
-        return new MemberTransferPlan(types, transferred, blocked);
+        return new MemberTransferPlan(types, transferred, blocked, keepsSetters);
 
         void Enqueue(IMethodSymbol method)
         {
@@ -508,7 +514,7 @@ internal sealed class MemberTransferPlan
         return (method.PartialDefinitionPart ?? method).OriginalDefinition;
     }
 
-    private sealed class Analysis(HashSet<ITypeSymbol> types, Compilation compilation)
+    private sealed class Analysis(HashSet<ITypeSymbol> types, Compilation compilation, Func<ITypeSymbol, bool> keepsSetters)
     {
         private readonly Dictionary<SyntaxTree, SemanticModel> _models = new();
 
@@ -607,7 +613,7 @@ internal sealed class MemberTransferPlan
 
         /// <summary>
         /// Whether the method writes a property of a generated type that has a setter: setters become <c>init</c>
-        /// accessors, which a method cannot call. Object and <c>with</c> initializers are fine.
+        /// accessors (unless the type keeps them), which a method cannot call. Object and <c>with</c> initializers are fine.
         /// </summary>
         public bool AssignsProperties(IMethodSymbol method)
         {
@@ -617,7 +623,8 @@ internal sealed class MemberTransferPlan
                 {
                     if (AssignmentTargets(operation).Any(target =>
                             target is IPropertyReferenceOperation { Property.SetMethod: { IsInitOnly: false } } reference
-                            && types.Contains(reference.Property.ContainingType.OriginalDefinition)))
+                            && types.Contains(reference.Property.ContainingType.OriginalDefinition)
+                            && !keepsSetters(reference.Property.ContainingType)))
                     {
                         return true;
                     }

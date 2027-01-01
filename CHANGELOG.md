@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## v0.8.0
+Entities that can be changed in memory, and fixes found by running the generator on open-source projects.
+
+- **MSBuild property `ReadonlyDbContextGenerator_Setters`**: `Init` (default, as before) or `Original` (readonly entities keep the declared accessors). With `Original`, methods that assign properties can be copied, so they no longer give `RDCTX003`, and interfaces with setters are kept.
+- **MSBuild property `ReadonlyDbContextGenerator_Collections`**: `ReadOnly` (default, `IReadOnlyCollection<ReadOnlyX>`) or `Original` (the declared type with readonly elements, `List<ReadOnlyX>`).
+- **Settings per context**: `[GenerateReadOnly(Setters = ReadOnlyEntitySetters.Original, Collections = ReadOnlyEntityCollections.Original)]` overrides the project for the entities of one context. An entity shared by several contexts keeps the original setters or collections when one of them does; the new warning `RDCTX013` reports it when another context explicitly asked for the default.
+- An unknown value of either property is reported with the new warning `RDCTX012`, and the default is used. `SaveChanges` throws in every case.
+
+- **Base classes from another assembly are kept.** An entity with source that derives from a class of another project (`Brand : AggregateRoot<Guid>`, `Organization : Core.Organization`) lost it, and with it the key and every inherited column. The base class is now generated from metadata. When both have the same name, the entity keeps the plain one (`ReadOnlyOrganization`) and the base class gets the suffix. Base classes without properties or fields are not generated.
+- A constructor that calls `base(id)` of such a class assigns the properties itself. When only the base class can set them, the constructor is left out, so that EF Core sets the value through the property.
+- **Framework base classes are kept as they are.** `AppUser : IdentityUser` still derives from `IdentityUser`, and `IdentityDbContext<AppUser>` becomes `IdentityDbContext<ReadOnlyAppUser>`. The inherited properties keep their setters.
+- **Foreign keys found by the name of the principal type.** `BasketItem.BasketId` without a navigation to `Basket` became a shadow key `BasketId1`, a column the database does not have. The store names convention now finds the original property (EF Core 7 or later).
+- **Interfaces that the readonly context cannot implement are left out**, with their explicit implementations: `IApplicationDbContext` with `DbSet<Order> Orders` gave CS0738 or CS0535. Other interfaces are kept.
+- **Attributes with array arguments on entities from other assemblies** are written as C# (`[Index(nameof(Key), IsUnique = true)]` was written with `{}`).
+- Types from other assemblies with a public parameterless constructor keep it public, so copied code such as `new Settings()` compiles.
+- `#region` and `#if` directives are left out of generated code: a member that is not copied could leave one half of a pair behind (CS1028). The code of the active `#if` branch is kept.
+- A documentation comment in the store names convention was not well-formed XML (CS1570).
+- Unused private fields of types built from metadata no longer give CS0169, CS0414 or CS0649, which failed builds with warnings as errors.
+
 ## v0.7.0
 Choosing which contexts get readonly counterparts.
 

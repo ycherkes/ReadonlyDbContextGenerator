@@ -10,4 +10,11 @@
   <ItemGroup>
     <CompilerVisibleProperty Include="ReadonlyDbContextGenerator_Mode" />
   </ItemGroup>
+
+  <!-- Whether readonly entities can be changed in memory. Setters: Init (default) or Original; Collections: ReadOnly
+       (default) or Original. See docs/configuration.md, "Entities that can be changed in memory". -->
+  <ItemGroup>
+    <CompilerVisibleProperty Include="ReadonlyDbContextGenerator_Setters" />
+    <CompilerVisibleProperty Include="ReadonlyDbContextGenerator_Collections" />
+  </ItemGroup>
 </Project>

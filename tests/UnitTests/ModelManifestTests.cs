@@ -562,6 +562,57 @@ public class ModelManifestTests
         Assert.Equal(typeof(ReadonlyModelDesignTimeServices).AssemblyQualifiedName!.Split(',')[0] + ", ReadonlyDbContextGenerator.Design", attribute.TypeName);
     }
 
+    [Fact]
+    public void MembersOfInternalTypesWithReadonlyCounterpartsAreKept()
+    {
+        // The project cannot name Address and Line, but it can name ReadOnlyAddress and ReadOnlyLine. Secret has no counterpart.
+        var domain = Emit(GeneratorHarness.CreateCompilation("InternalShopDomain", GeneratorHarness.Parse("""
+            using System.Collections.Generic;
+            namespace Shop.Domain
+            {
+                internal class Address { public int Id { get; set; } public string City { get; set; } = ""; }
+                internal class Line { public int Id { get; set; } public string Sku { get; set; } = ""; }
+                internal class Secret { }
+                public class Order
+                {
+                    private readonly List<Line> _lines = new();
+                    private Address[] _previous = new Address[0];
+                    private Secret _secret = new();
+                    private List<Secret> _secrets = new();
+                    public int Id { get; set; }
+                    internal Address Address { get; set; } = null!;
+                    internal IReadOnlyCollection<Line> Lines => _lines;
+                    internal Secret Secret { get; set; } = null!;
+                }
+            }
+            """)));
+        var compilation = GeneratorHarness.CreateCompilation("InternalShopInfrastructure", GeneratorHarness.Parse("""
+            using Microsoft.EntityFrameworkCore;
+            using Shop.Domain;
+            namespace Shop.Infrastructure { public class ShopContext : DbContext { public DbSet<Order> Orders { get; set; } = null!; } }
+            """)).AddReferences(MetadataReference.CreateFromImage(domain));
+        const string manifest = """
+            { "formatVersion": 1, "context": "Shop.Infrastructure.ShopContext", "entityTypes": [
+              { "clrType": "Shop.Domain.Order", "members": [] },
+              { "clrType": "Shop.Domain.Address", "members": [] },
+              { "clrType": "Shop.Domain.Line", "members": [] } ] }
+            """;
+
+        var driver = GeneratorHarness.CreateDriver()
+            .AddAdditionalTexts([new InMemoryAdditionalText(Path.Combine("C:", "src", "ShopContext.readonlymodel.json"), manifest)])
+            .RunGeneratorsAndUpdateCompilation(compilation, out var output, out _);
+        var result = driver.GetRunResult().Results.Single();
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Empty(output.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        var order = result.GeneratedSource("ReadOnlyOrder.g.cs");
+        Assert.Contains("internal ReadOnlyAddress Address { get; init; }", order);
+        Assert.Contains("List<ReadOnlyLine> _lines", order);
+        Assert.Contains("ReadOnlyAddress[] _previous", order);
+        Assert.Contains("IReadOnlyCollection<ReadOnlyLine> Lines => _lines;", order);
+        Assert.DoesNotContain("Secret", order);
+    }
+
     private static string Manifest(string orderMembers, string context = "Shop.Infrastructure.ShopContext") => $$"""
         {
           "formatVersion": 1,

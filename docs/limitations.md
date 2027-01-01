@@ -1,6 +1,6 @@
 # Read-only contract and limitations
 
-Generated contexts are separate types based on the original context declaration and throw `NotSupportedException` from every `SaveChanges` and `SaveChangesAsync` overload. Generated entities expose `init` accessors, and generated interfaces expose queryable sets rather than mutable `DbSet` members.
+Generated contexts are separate types based on the original context declaration and throw `NotSupportedException` from every `SaveChanges` and `SaveChangesAsync` overload. Generated entities expose `init` accessors (unless [configured otherwise](https://github.com/ycherkes/ReadonlyDbContextGenerator/blob/main/docs/configuration.md#entities-that-can-be-changed-in-memory)), and generated interfaces expose queryable sets rather than mutable `DbSet` members. Interfaces of the original context that name its entities (`IApplicationDbContext` with `DbSet<Order> Orders`) are not implemented by the readonly context; `IReadOnlyXDbContext` takes their place.
 
 This is an application-level guard. EF Core bulk operations such as `ExecuteUpdate` and `ExecuteDelete` run directly against the database and do not call `SaveChanges`. Use database credentials with read-only permissions when writes must be prevented reliably.
 
