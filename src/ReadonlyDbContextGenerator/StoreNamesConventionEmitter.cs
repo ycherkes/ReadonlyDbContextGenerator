@@ -122,7 +122,8 @@ internal sealed class StoreNamesConventionEmitter
 
         builder.AppendLine("        /// <summary>");
         builder.AppendLine("        /// Restores the store names that EF Core derives from the original type names (tables of entities without a DbSet,");
-        builder.AppendLine("        /// default discriminator values, shadow foreign keys, join tables) unless they are configured explicitly.");
+        builder.AppendLine("        /// default discriminator values, shadow foreign keys, join tables) unless they are configured explicitly, and the");
+        builder.AppendLine("        /// foreign key properties that it finds by these names.");
         builder.AppendLine("        /// </summary>");
         builder.AppendLine($"        private sealed class {ConventionClassName} : global::Microsoft.EntityFrameworkCore.Metadata.Conventions.IModelFinalizingConvention");
         builder.AppendLine("        {");
@@ -146,6 +147,8 @@ internal sealed class StoreNamesConventionEmitter
         builder.AppendLine("                global::Microsoft.EntityFrameworkCore.Metadata.Builders.IConventionModelBuilder modelBuilder,");
         builder.AppendLine("                global::Microsoft.EntityFrameworkCore.Metadata.Conventions.IConventionContext<global::Microsoft.EntityFrameworkCore.Metadata.Builders.IConventionModelBuilder> context)");
         builder.AppendLine("            {");
+        builder.AppendLine("                RestoreForeignKeyProperties(modelBuilder);");
+        builder.AppendLine();
         if (_isRelational)
         {
             builder.AppendLine("                var tables = new global::System.Collections.Generic.List<(global::Microsoft.EntityFrameworkCore.Metadata.IConventionEntityType EntityType, string Table)>();");
@@ -346,7 +349,7 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine("                return Restore(property.Name, NavigationNames(entityType, property)) ?? property.Name;");
             builder.AppendLine("            }");
             builder.AppendLine();
-            builder.AppendLine("            /// <summary>The table is named after a DbSet of this entity type (DbSet<Audit> ReadOnlyOrder names only Audit's table).</summary>");
+            builder.AppendLine("            /// <summary>The table is named after a DbSet of this entity type (DbSet&lt;Audit&gt; ReadOnlyOrder names only Audit's table).</summary>");
             builder.AppendLine("            private static bool IsDbSetTable(global::Microsoft.EntityFrameworkCore.Metadata.IConventionEntityType entityType, string table)");
             builder.AppendLine("            {");
             builder.AppendLine("                if (!DbSetNames.Contains(table)) return false;");
@@ -416,13 +419,6 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine();
             builder.AppendLine("            private static bool HasClrMember(global::Microsoft.EntityFrameworkCore.Metadata.IConventionSkipNavigation navigation) =>");
             builder.AppendLine("                navigation.PropertyInfo != null || navigation.FieldInfo != null;");
-            builder.AppendLine();
-            builder.AppendLine("            /// <summary>");
-            builder.AppendLine("            /// A property without a CLR member that EF Core created: a shadow foreign key, or an indexer foreign key of an");
-            builder.AppendLine("            /// implicit many-to-many join entity (a property bag).");
-            builder.AppendLine("            /// </summary>");
-            builder.AppendLine("            private static bool IsCreatedByConvention(global::Microsoft.EntityFrameworkCore.Metadata.IConventionProperty property) =>");
-            builder.AppendLine("                (property.IsShadowProperty() || property.IsIndexerProperty()) && IsByConvention(property.GetConfigurationSource());");
             builder.AppendLine();
             builder.AppendLine("            /// <summary>The name, numbered like EF Core numbers it when another member of the type has it.</summary>");
             builder.AppendLine("            private static string Uniquify(");
@@ -510,6 +506,11 @@ internal sealed class StoreNamesConventionEmitter
             builder.AppendLine();
         }
 
+        foreach (var line in ForeignKeyMembers.Split('\n').Select(line => line.TrimEnd('\r')))
+        {
+            builder.AppendLine(line.Length == 0 ? line : "            " + line);
+        }
+
         builder.AppendLine("            private static bool IsByConvention(global::Microsoft.EntityFrameworkCore.Metadata.ConfigurationSource? source) =>");
         builder.AppendLine("                source is null or global::Microsoft.EntityFrameworkCore.Metadata.ConfigurationSource.Convention;");
         builder.AppendLine();
@@ -568,6 +569,176 @@ internal sealed class StoreNamesConventionEmitter
         builder.AppendLine("}");
         return builder.ToString();
     }
+
+    /// <summary>
+    /// Members of the convention that find the foreign keys EF Core finds in the original model by the name of the principal
+    /// type. They follow EF Core's <c>ForeignKeyPropertyDiscoveryConvention</c>, which looks for <c>ReadOnlyBasketId</c> here.
+    /// </summary>
+    internal const string ForeignKeyMembers = """
+        /// <summary>
+        /// EF Core uses a property named after the principal type (BasketId for Basket) as the foreign key. Here the type is
+        /// ReadOnlyBasket, so EF Core finds no such property and creates a shadow foreign key, a column the database does not
+        /// have. The property is looked up again by the original type name, by the rules EF Core follows.
+        /// </summary>
+        private static void RestoreForeignKeyProperties(global::Microsoft.EntityFrameworkCore.Metadata.Builders.IConventionModelBuilder modelBuilder)
+        {
+            var foreignKeys = new global::System.Collections.Generic.List<global::Microsoft.EntityFrameworkCore.Metadata.IConventionForeignKey>();
+            foreach (var entityType in modelBuilder.Metadata.GetEntityTypes())
+            {
+                foreignKeys.AddRange(entityType.GetDeclaredForeignKeys());
+            }
+
+            foreach (var foreignKey in foreignKeys)
+            {
+                if (!foreignKey.IsInModel
+                    || !IsByConvention(foreignKey.GetPropertiesConfigurationSource())
+                    || !global::System.Linq.Enumerable.All(foreignKey.Properties, IsCreatedByConvention))
+                {
+                    continue;
+                }
+
+                // Either end can hold the key when the relationship does not say which (User.Profile and Profile.UserId).
+                var canInvert = !foreignKey.IsOwnership
+                    && !foreignKey.DeclaringEntityType.IsKeyless
+                    && foreignKey.PrincipalToDependent?.IsCollection != true
+                    && (foreignKey.IsUnique || IsByConvention(foreignKey.GetIsUniqueConfigurationSource()))
+                    && foreignKey.DeclaringEntityType.FindOwnership() == null
+                    && foreignKey.PrincipalEntityType.FindOwnership() == null
+                    && IsByConvention(foreignKey.GetPrincipalEndConfigurationSource());
+
+                var onDependent = FindForeignKeyProperties(foreignKey, true, false);
+                var onPrincipal = canInvert ? FindForeignKeyProperties(foreignKey, false, false) : null;
+                if (onDependent == null && onPrincipal == null && canInvert && foreignKey.IsUnique
+                    && foreignKey.DeclaringEntityType.BaseType == null
+                    && foreignKey.DeclaringEntityType != foreignKey.PrincipalEntityType)
+                {
+                    onDependent = FindForeignKeyProperties(foreignKey, true, true);
+                    onPrincipal = FindForeignKeyProperties(foreignKey, false, true);
+                }
+
+                // With a match on both ends the principal is ambiguous: EF Core keeps the shadow key.
+                if (onDependent != null && onPrincipal == null)
+                {
+                    foreignKey.Builder.HasForeignKey(onDependent, fromDataAnnotation: true);
+                }
+                else if (onPrincipal != null && onDependent == null)
+                {
+                    foreignKey.Builder
+                        .HasEntityTypes(foreignKey.DeclaringEntityType, foreignKey.PrincipalEntityType, fromDataAnnotation: true)
+                        ?.HasForeignKey(onPrincipal, fromDataAnnotation: true);
+                }
+            }
+        }
+
+        private static global::System.Collections.Generic.IReadOnlyList<global::Microsoft.EntityFrameworkCore.Metadata.IConventionProperty>? FindForeignKeyProperties(
+            global::Microsoft.EntityFrameworkCore.Metadata.IConventionForeignKey foreignKey,
+            bool onDependent,
+            bool matchPrimaryKey)
+        {
+            var entityType = onDependent ? foreignKey.DeclaringEntityType : foreignKey.PrincipalEntityType;
+            var referencedType = onDependent ? foreignKey.PrincipalEntityType : foreignKey.DeclaringEntityType;
+            var referencedProperties = onDependent ? foreignKey.PrincipalKey.Properties : foreignKey.DeclaringEntityType.FindPrimaryKey()?.Properties;
+            if (referencedProperties == null
+                || referencedType.HasSharedClrType
+                || Restore(referencedType.ShortName(), NoNames) is not { } originalName)
+            {
+                return null;
+            }
+
+            // A property named after the navigation comes first. EF Core has seen it and did not use it: it stops there.
+            var navigation = onDependent ? foreignKey.DependentToPrincipal : foreignKey.PrincipalToDependent;
+            if (navigation != null && FindPropertiesNamedAfter(entityType, navigation.Name, referencedProperties) != null)
+            {
+                return null;
+            }
+
+            var properties = FindPropertiesNamedAfter(entityType, originalName, referencedProperties);
+            if (properties == null)
+            {
+                return null;
+            }
+
+            for (var i = 0; i < properties.Count; i++)
+            {
+                if (WithoutNullable(properties[i].ClrType) != WithoutNullable(referencedProperties[i].ClrType))
+                {
+                    return null;
+                }
+            }
+
+            foreach (var key in entityType.GetKeys())
+            {
+                if (global::System.Linq.Enumerable.All(key.Properties, property => properties.Contains(property))
+                    && (!foreignKey.IsUnique || (key.IsPrimaryKey() && !matchPrimaryKey)))
+                {
+                    return null;
+                }
+            }
+
+            // The first relationship takes the property, the others keep shadow keys.
+            foreach (var other in entityType.FindForeignKeys(properties))
+            {
+                if (other != foreignKey) return null;
+            }
+
+            foreach (var derivedType in entityType.GetDerivedTypes())
+            {
+                foreach (var other in derivedType.FindDeclaredForeignKeys(properties))
+                {
+                    if (other != foreignKey) return null;
+                }
+            }
+
+            return properties;
+        }
+
+        /// <summary>Basket + Id for every referenced property; BasketId also for a single key with another name.</summary>
+        private static global::System.Collections.Generic.List<global::Microsoft.EntityFrameworkCore.Metadata.IConventionProperty>? FindPropertiesNamedAfter(
+            global::Microsoft.EntityFrameworkCore.Metadata.IConventionEntityType entityType,
+            string baseName,
+            global::System.Collections.Generic.IReadOnlyList<global::Microsoft.EntityFrameworkCore.Metadata.IConventionProperty> referencedProperties)
+        {
+            var result = new global::System.Collections.Generic.List<global::Microsoft.EntityFrameworkCore.Metadata.IConventionProperty>();
+            foreach (var referencedProperty in referencedProperties)
+            {
+                var property = FindPropertyNamed(entityType, baseName + referencedProperty.Name)
+                    ?? (referencedProperties.Count == 1 ? FindPropertyNamed(entityType, baseName + "Id") : null);
+                if (property == null)
+                {
+                    return null;
+                }
+
+                result.Add(property);
+            }
+
+            return result;
+        }
+
+        private static global::Microsoft.EntityFrameworkCore.Metadata.IConventionProperty? FindPropertyNamed(
+            global::Microsoft.EntityFrameworkCore.Metadata.IConventionEntityType entityType,
+            string name)
+        {
+            foreach (var property in entityType.GetProperties())
+            {
+                if (!IsCreatedByConvention(property) && string.Equals(property.Name, name, global::System.StringComparison.OrdinalIgnoreCase))
+                {
+                    return property;
+                }
+            }
+
+            return null;
+        }
+
+        private static global::System.Type WithoutNullable(global::System.Type type) => global::System.Nullable.GetUnderlyingType(type) ?? type;
+
+        /// <summary>
+        /// A property without a CLR member that EF Core created: a shadow foreign key, or an indexer foreign key of an
+        /// implicit many-to-many join entity (a property bag).
+        /// </summary>
+        private static bool IsCreatedByConvention(global::Microsoft.EntityFrameworkCore.Metadata.IConventionProperty property) =>
+            (property.IsShadowProperty() || property.IsIndexerProperty()) && IsByConvention(property.GetConfigurationSource());
+
+        """;
 
     private static string Literal(string value) => SymbolDisplay.FormatLiteral(value, quote: true);
 

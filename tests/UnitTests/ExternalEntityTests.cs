@@ -602,9 +602,9 @@ public class ExternalEntityTests
 
         var (result, _) = Generate(context, domainSource: domain);
 
-        Assert.Contains("protected ReadOnlyEntity() { }", result.GeneratedSource("ReadOnlyEntity.g.cs"));
-        Assert.Contains("protected ReadOnlyOrder() { }", result.GeneratedSource("ReadOnlyOrder.g.cs"));
-        Assert.Contains("private ReadOnlyRefund() { }", result.GeneratedSource("ReadOnlyRefund.g.cs"));
+        Assert.Contains("public ReadOnlyEntity() { }", result.GeneratedSource("ReadOnlyEntity.g.cs"));
+        Assert.Contains("public ReadOnlyOrder() { }", result.GeneratedSource("ReadOnlyOrder.g.cs"));
+        Assert.Contains("public ReadOnlyRefund() { }", result.GeneratedSource("ReadOnlyRefund.g.cs"));
     }
 
     [Fact]
@@ -688,5 +688,191 @@ public class ExternalEntityTests
         var (result, _) = Generate(Context("b.Entity<Order>().Property(o => o.Number).HasMaxLength(Order.NumberLength);"));
 
         Assert.Contains("HasMaxLength(Order.NumberLength)", result.GeneratedSource("ReadOnlyShopContext.g.cs"));
+    }
+
+    [Fact]
+    public void CopiedCodeCreatesTypesFromOtherAssemblies()
+    {
+        var domain = """
+            namespace Shop.Domain
+            {
+                public class Settings { public string Theme { get; set; } = ""; }
+                public class Order { public int Id { get; set; } public Settings Settings { get; set; } = new(); }
+            }
+            """;
+
+        Generate(Context("b.Entity<Order>().OwnsOne(o => o.Settings); var defaults = new Settings();"), domainSource: domain);
+    }
+
+    [Fact]
+    public void ArrayArgumentsOfAttributesAreWrittenAsExpressions()
+    {
+        // Index(string, params string[]): the compiler passes an array, also an empty one.
+        var domain = """
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Shop.Domain
+            {
+                [Index(nameof(Key), IsUnique = true)]
+                [Index(nameof(Key), nameof(Id), nameof(Name), IsDescending = new[] { true, false, true })]
+                public class Order
+                {
+                    public int Id { get; set; }
+                    public string Key { get; set; } = "";
+                    public string Name { get; set; } = "";
+                }
+            }
+            """;
+
+        var (_, output) = Generate(Context(), domainSource: domain);
+
+        var indexes = Generated(output, "ReadOnlyOrder").GetAttributes()
+            .Where(a => a.AttributeClass!.Name == "IndexAttribute").ToList();
+        Assert.Equal(2, indexes.Count);
+        Assert.Empty(indexes[0].ConstructorArguments[1].Values);
+        Assert.Equal(true, Assert.Single(indexes[0].NamedArguments).Value.Value);
+        Assert.Equal(["Id", "Name"], indexes[1].ConstructorArguments[1].Values.Select(v => v.Value));
+        Assert.Equal([true, false, true], Assert.Single(indexes[1].NamedArguments).Value.Values.Select(v => v.Value));
+    }
+
+    private const string SharedKernel = """
+        namespace Shop.Kernel
+        {
+            public abstract class Validatable { public bool Validate() => true; }
+            public abstract class Entity<TId> : Validatable
+            {
+                private int? _hash;
+                protected Entity() { }
+                protected Entity(TId id) { Id = id; }
+                public TId Id { get; protected set; } = default!;
+                public override int GetHashCode() => _hash ??= 1;
+            }
+            public class Order : Entity<int> { public string Number { get; set; } = ""; }
+            public class Sealed : Validatable
+            {
+                public Sealed(int code) { Code = code; }
+                public int Code { get; private set; }
+            }
+        }
+        """;
+
+    private static (GeneratorRunResult Result, Compilation Output) GenerateWithKernel(string members, string extra = "") => Generate($$"""
+        using Microsoft.EntityFrameworkCore;
+        using Shop.Kernel;
+
+        namespace Shop.Infrastructure
+        {
+            {{members}}
+            public class ShopContext : DbContext
+            {
+                public DbSet<Item> Items { get; set; } = null!;
+                {{extra}}
+            }
+        }
+        """, domainSource: SharedKernel);
+
+    private static INamedTypeSymbol Generated(Compilation output, string name) =>
+        Assert.IsAssignableFrom<INamedTypeSymbol>(Assert.Single(output.GetSymbolsWithName(name, SymbolFilter.Type)));
+
+    [Fact]
+    public void EntityWithSourceKeepsItsBaseClassFromAnotherAssembly()
+    {
+        var (result, output) = GenerateWithKernel("public class Item : Entity<int> { public string Name { get; set; } = \"\"; }");
+
+        var baseType = Generated(output, "ReadOnlyItem").BaseType!;
+        Assert.Equal("ReadOnlyEntity", baseType.Name);
+        Assert.Equal(SpecialType.System_Int32, baseType.TypeArguments.Single().SpecialType);
+        var id = Assert.Single(baseType.GetMembers("Id").OfType<IPropertySymbol>());
+        Assert.True(id.SetMethod!.IsInitOnly);
+        // The private field is not used here, which must not fail a build with warnings as errors.
+        Assert.DoesNotContain(output.GetDiagnostics(), d => d.Id is "CS0169" or "CS0649" or "CS0414");
+        Assert.Empty(result.Diagnostics);
+    }
+
+    [Fact]
+    public void BaseClassWithoutDataKeepsItsOriginalType()
+    {
+        var (_, output) = GenerateWithKernel("public class Item : Entity<int> { }",
+            "public bool IsValid(object entity) => entity is Validatable v && v.Validate();");
+
+        Assert.NotNull(Generated(output, "ReadOnlyEntity"));
+        Assert.Empty(output.GetSymbolsWithName("ReadOnlyValidatable", SymbolFilter.Type));
+    }
+
+    [Fact]
+    public void EntityNamedLikeItsBaseClassKeepsThePlainName()
+    {
+        var (_, output) = GenerateWithKernel("public class Order : Shop.Kernel.Order { public Item? Item { get; set; } } public class Item { public int Id { get; set; } public Order? Order { get; set; } }");
+
+        var order = Generated(output, "ReadOnlyOrder");
+        Assert.Single(order.GetMembers("Item"));
+        Assert.Equal("ReadOnlyOrder_Shop_Kernel", order.BaseType!.Name);
+        Assert.Single(order.BaseType.GetMembers("Number"));
+        Assert.Equal("ReadOnlyEntity", order.BaseType.BaseType!.Name);
+    }
+
+    [Fact]
+    public void ConstructorThatPassesTheKeyToTheBaseClassAssignsItItself()
+    {
+        var (result, _) = GenerateWithKernel("public class Item : Entity<int> { public Item(int id, string name) : base(id) { Name = name; } public string Name { get; set; } }");
+
+        var item = result.GeneratedSource("ReadOnlyItem.g.cs");
+        Assert.DoesNotContain("base(", item);
+        Assert.Contains("this.Id = id;", item);
+    }
+
+    [Fact]
+    public void ConstructorThatOnlyTheBaseClassCanHonorIsReplaced()
+    {
+        // Code has a private setter: with the constructor kept, EF Core would bind code and the value would be lost.
+        var (result, output) = GenerateWithKernel("public class Item : Sealed { public Item(int code) : base(code) { } public int Id { get; set; } }");
+
+        var constructor = Assert.Single(Generated(output, "ReadOnlyItem").InstanceConstructors);
+        Assert.Empty(constructor.Parameters);
+        Assert.Contains("protected ReadOnlyItem()", result.GeneratedSource("ReadOnlyItem.g.cs"));
+    }
+
+    [Fact]
+    public void FrameworkBaseClassIsKept()
+    {
+        // ASP.NET Core Identity: IdentityUser holds mapped columns and the type constraints of IdentityDbContext require it.
+        var identity = GeneratorHarness.CreateCompilation("Microsoft.Extensions.Identity.Stores", GeneratorHarness.Parse("""
+            namespace Microsoft.AspNetCore.Identity
+            {
+                public class IdentityUser
+                {
+                    public virtual string Id { get; set; } = "";
+                    public virtual string? UserName { get; set; }
+                }
+            }
+            """));
+        using var image = new MemoryStream();
+        Assert.True(identity.Emit(image).Success);
+        var compilation = GeneratorHarness.CreateCompilation("IdentityApp", GeneratorHarness.Parse("""
+            using Microsoft.AspNetCore.Identity;
+            using Microsoft.EntityFrameworkCore;
+
+            namespace Sample
+            {
+                public class AppUser : IdentityUser
+                {
+                    public AppUser() { UserName = "new"; }
+                    public override string Id { get; set; } = "";
+                    public string City { get; set; } = "";
+                }
+
+                public class AppContext : DbContext
+                {
+                    public DbSet<AppUser> Users { get; set; } = null!;
+                }
+            }
+            """)).AddReferences(MetadataReference.CreateFromImage(image.ToArray()));
+
+        GeneratorHarness.CreateDriver().RunGeneratorsAndUpdateCompilation(compilation, out var output, out _);
+
+        Assert.DoesNotContain(output.GetDiagnostics(), d => d.Severity == DiagnosticSeverity.Error);
+        var user = output.GetTypeByMetadataName("Sample.Generated.ReadOnlyAppUser")!;
+        Assert.Equal("IdentityUser", user.BaseType!.Name);
+        Assert.True(((IPropertySymbol)user.GetMembers("City").Single()).SetMethod!.IsInitOnly);
     }
 }

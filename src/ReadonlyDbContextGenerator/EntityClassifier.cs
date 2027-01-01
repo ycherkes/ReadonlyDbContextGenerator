@@ -153,6 +153,49 @@ internal sealed class EntityClassifier
         && named.ContainingAssembly != null
         && !IsFrameworkAssembly(named.ContainingAssembly);
 
+    /// <summary>
+    /// A framework base class of an entity (<c>IdentityUser</c>) that the readonly counterpart derives from as well: its
+    /// properties are mapped columns, and types such as <c>IdentityDbContext&lt;TUser&gt;</c> require it. It needs a
+    /// parameterless constructor and no abstract members, which the readonly counterpart may not implement.
+    /// </summary>
+    public static bool IsKeptBaseType(ITypeSymbol baseType)
+    {
+        if (baseType is not INamedTypeSymbol { TypeKind: TypeKind.Class, SpecialType: SpecialType.None, IsStatic: false } named
+            || named.DeclaringSyntaxReferences.Length > 0
+            || named.ContainingAssembly == null
+            || !IsFrameworkAssembly(named.ContainingAssembly)
+            || !named.InstanceConstructors.Any(constructor => constructor.Parameters.Length == 0
+                && constructor.DeclaredAccessibility is Accessibility.Public or Accessibility.Protected or Accessibility.ProtectedOrInternal))
+        {
+            return false;
+        }
+
+        for (var type = named; type != null; type = type.BaseType)
+        {
+            if (type.GetMembers().Any(member => member.IsAbstract))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Whether the property overrides one of a base class that is kept as it is (<see cref="IsKeptBaseType"/>): the
+    /// override must have the same accessors, so its setter does not become <c>init</c>.
+    /// </summary>
+    public static bool OverridesPropertyOfKeptBase(IPropertySymbol property)
+    {
+        var root = property;
+        while (root?.OverriddenProperty != null)
+        {
+            root = root.OverriddenProperty;
+        }
+
+        return root != null && !SymbolEqualityComparer.Default.Equals(root, property) && IsKeptBaseType(root.ContainingType);
+    }
+
     private static bool IsFrameworkAssembly(IAssemblySymbol assembly)
     {
         var name = assembly.Identity.Name;

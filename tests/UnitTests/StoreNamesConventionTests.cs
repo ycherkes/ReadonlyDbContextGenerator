@@ -334,6 +334,23 @@ namespace UnitTests
     public class StoreNamesConventionTests
     {
         [Fact]
+        public void DocumentationCommentsOfTheConventionAreWellFormed()
+        {
+            var result = GeneratorHarness.RunAndAssertCompiles("""
+                using Microsoft.EntityFrameworkCore;
+                namespace Sample
+                {
+                    public class Order { public int Id { get; set; } }
+                    public class AppDbContext : DbContext { public DbSet<Order> Orders { get; set; } = null!; }
+                }
+                """);
+
+            var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(result.GeneratedSource("ReadOnlyAppDbContext.StoreNames.g.cs"),
+                new Microsoft.CodeAnalysis.CSharp.CSharpParseOptions(documentationMode: Microsoft.CodeAnalysis.DocumentationMode.Diagnose));
+            Assert.Empty(tree.GetDiagnostics());
+        }
+
+        [Fact]
         public void ReadonlyModelHasTheStoreNamesOfTheOriginalModel()
         {
             using var connection = new SqliteConnection("Data Source=:memory:");

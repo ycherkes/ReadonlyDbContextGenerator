@@ -79,13 +79,17 @@ internal sealed class ExternalEntityEmitter
         var members = new StringBuilder();
 
         // EF Core materializes the entity through a parameterless constructor and the property accessors. Readonly
-        // counterparts of derived types call it, so it is private only in sealed types.
+        // counterparts of derived types call it, so it is private only in sealed types. It stays public when the original is:
+        // copied code creates such types (a default value in a conversion, new Settings()).
         if (userPart == null || !userPart.InstanceConstructors.Any(c => c.Parameters.Length == 0 && !c.IsImplicitlyDeclared))
         {
-            members.AppendLine($"    {(view.IsSealed ? "private" : "protected")} {readonlyName}() {{ }}");
+            var isPublic = !view.IsAbstract && view.InstanceConstructors.Any(c =>
+                c.Parameters.Length == 0 && c.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Public);
+            members.AppendLine($"    {(isPublic ? "public" : view.IsSealed ? "private" : "protected")} {readonlyName}() {{ }}");
         }
 
-        foreach (var field in fields.Where(field => !field.Name.StartsWith("<", StringComparison.Ordinal) && !userMembers.Contains(field.Name)))
+        // Members of types that this project cannot name (internal to the other assembly) cannot be declared here.
+        foreach (var field in fields.Where(field => !field.Name.StartsWith("<", StringComparison.Ordinal) && !userMembers.Contains(field.Name) && IsAccessible(field.Type)))
         {
             // Field initializers are IL only. A collection field gets an empty collection, as the original most likely does,
             // so an unloaded navigation is empty rather than null; a field declared nullable stays null.
@@ -97,7 +101,7 @@ internal sealed class ExternalEntityEmitter
 
         foreach (var property in view.GetMembers().OfType<IPropertySymbol>()
                      .Where(p => !p.IsStatic && !p.IsIndexer && !p.IsImplicitlyDeclared && p.ExplicitInterfaceImplementations.Length == 0)
-                     .Where(p => !userMembers.Contains(p.Name)))
+                     .Where(p => !userMembers.Contains(p.Name) && IsAccessible(p.Type)))
         {
             var declaration = EmitProperty(view, property, fields, readonlyName, reportDiagnostic);
             if (declaration != null)
@@ -108,6 +112,8 @@ internal sealed class ExternalEntityEmitter
 
         var source = new StringBuilder();
         source.AppendLine("#nullable enable annotations");
+        // The methods that use the private fields are not reproduced; EF Core may still map the fields.
+        source.AppendLine("#pragma warning disable CS0169, CS0414, CS0649");
         source.AppendLine("using System;");
         source.AppendLine("using System.Collections.Generic;");
         source.AppendLine();
@@ -123,6 +129,9 @@ internal sealed class ExternalEntityEmitter
         return (hintName, source.ToString());
     }
 
+    private bool IsAccessible(ITypeSymbol type) =>
+        type is ITypeParameterSymbol || _analysis.AllMembersCompilation.IsSymbolAccessibleWithin(type, _analysis.AllMembersCompilation.Assembly);
+
     private string EmitProperty(INamedTypeSymbol type, IPropertySymbol property, IReadOnlyList<IFieldSymbol> fields, string readonlyName,
         Action<Diagnostic> reportDiagnostic)
     {
@@ -132,6 +141,7 @@ internal sealed class ExternalEntityEmitter
             ? $"global::System.Collections.Generic.IReadOnlyCollection<{Render(element)}>{(IsAnnotated(property.Type) ? "?" : "")}"
             : Render(property.Type);
         var name = Escape(property.Name);
+        var setter = EntityClassifier.OverridesPropertyOfKeptBase(property) ? "set" : "init";
 
         // An auto-property: a stored value with the original accessors; a setter becomes init.
         if (fields.Any(field => field.Name == $"<{property.Name}>k__BackingField"))
@@ -140,7 +150,7 @@ internal sealed class ExternalEntityEmitter
             accessors.Append(AccessorAccessibility(property, property.GetMethod)).Append("get; ");
             if (property.SetMethod != null)
             {
-                accessors.Append(AccessorAccessibility(property, property.SetMethod)).Append("init; ");
+                accessors.Append(AccessorAccessibility(property, property.SetMethod)).Append(setter).Append("; ");
             }
 
             accessors.Append('}');
@@ -187,7 +197,7 @@ internal sealed class ExternalEntityEmitter
                 if (property.SetMethod != null && _analysis.AllMembersCompilation.HasImplicitConversion(property.Type, backingField.Type))
                 {
                     var field = Escape(backingField.Name);
-                    return $"{accessibility} {propertyType} {name} {{ {AccessorAccessibility(property, property.GetMethod)}get => {field}; {AccessorAccessibility(property, property.SetMethod)}init => {field} = value; }}";
+                    return $"{accessibility} {propertyType} {name} {{ {AccessorAccessibility(property, property.GetMethod)}get => {field}; {AccessorAccessibility(property, property.SetMethod)}{setter} => {field} = value; }}";
                 }
 
                 return $"{accessibility} {propertyType} {name} => {Escape(backingField.Name)};";
@@ -197,7 +207,7 @@ internal sealed class ExternalEntityEmitter
         // A settable property without a field of its own: keep it as stored data.
         if (property.SetMethod != null)
         {
-            return $"{accessibility} {propertyType} {name} {{ {AccessorAccessibility(property, property.GetMethod)}get; {AccessorAccessibility(property, property.SetMethod)}init; }}";
+            return $"{accessibility} {propertyType} {name} {{ {AccessorAccessibility(property, property.GetMethod)}get; {AccessorAccessibility(property, property.SetMethod)}{setter}; }}";
         }
 
         // A computed property: its body is IL only. Readonly code that references it gets a getter that throws.
@@ -247,7 +257,7 @@ internal sealed class ExternalEntityEmitter
         modifiers.Add(type.IsRecord ? "record" : "class");
 
         var typeParameters = type.TypeParameters.Length == 0 ? "" : "<" + string.Join(", ", type.TypeParameters.Select(p => p.Name)) + ">";
-        var baseList = type.BaseType != null && TryGetReadonlyName(type.BaseType, out _) ? " : " + Render(type.BaseType) : "";
+        var baseList = type.BaseType != null && (TryGetReadonlyName(type.BaseType, out _) || EntityClassifier.IsKeptBaseType(type.BaseType)) ? " : " + Render(type.BaseType) : "";
         var constraints = string.Concat(type.TypeParameters.Select(Constraint));
         return $"{string.Join(" ", modifiers)} {readonlyName}{typeParameters}{baseList}{constraints}";
     }
@@ -354,7 +364,8 @@ internal sealed class ExternalEntityEmitter
     {
         if (property.IsOverride)
         {
-            return property.OverriddenProperty is { } overridden && TryGetReadonlyName(overridden.ContainingType, out _)
+            return property.OverriddenProperty is { } overridden
+                   && (TryGetReadonlyName(overridden.ContainingType, out _) || EntityClassifier.OverridesPropertyOfKeptBase(property))
                 ? (property.IsSealed ? " sealed override" : " override")
                 : "";
         }
@@ -431,8 +442,8 @@ internal sealed class ExternalEntityEmitter
                 continue;
             }
 
-            var arguments = attribute.ConstructorArguments.Select(argument => argument.ToCSharpString())
-                .Concat(attribute.NamedArguments.Select(argument => $"{argument.Key} = {argument.Value.ToCSharpString()}"))
+            var arguments = attribute.ConstructorArguments.Select(RenderConstant)
+                .Concat(attribute.NamedArguments.Select(argument => $"{argument.Key} = {RenderConstant(argument.Value)}"))
                 .ToList();
             builder.Append(indent).Append('[').Append(attribute.AttributeClass.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat));
             if (arguments.Count > 0)
@@ -444,6 +455,28 @@ internal sealed class ExternalEntityEmitter
         }
 
         return builder.ToString();
+    }
+
+    /// <summary>
+    /// An attribute argument in C#. <c>ToCSharpString</c> writes an array as <c>{"A", "B"}</c>, which is not an expression:
+    /// <c>[Index("A", "B")]</c> has a <c>params</c> array, also when it is empty.
+    /// </summary>
+    private static string RenderConstant(TypedConstant constant)
+    {
+        if (constant.Kind != TypedConstantKind.Array)
+        {
+            return constant.ToCSharpString();
+        }
+
+        if (constant.IsNull)
+        {
+            return "null";
+        }
+
+        var elementType = ((IArrayTypeSymbol)constant.Type).ElementType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        return constant.Values.Length == 0
+            ? $"new {elementType}[0]"
+            : $"new {elementType}[] {{ {string.Join(", ", constant.Values.Select(RenderConstant))} }}";
     }
 
     /// <summary>The user's own part of the partial readonly type, if they declared one in the generated namespace.</summary>

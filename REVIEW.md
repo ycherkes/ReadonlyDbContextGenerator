@@ -144,6 +144,7 @@ This limitation is described in the README. Entities in another assembly were li
 | TPH derived types referenced only from configuration (`HasValue<CardPayment>`) were not generated. Entity types named by Fluent API calls in contexts and configurations are now generated (A3). | v0.5.0 |
 | Members of entities from other assemblies were classified only by naming conventions. The optional EF model manifest (`ReadonlyDbContextGenerator.Design`) gives the generator the real mapping: fields, converted types, entity types (X2, classification part). | v0.6.0 |
 | Nested entity types with the same name in one namespace (`Sales.Item`, `Billing.Item`) got the same generated name, and generation failed with a duplicate source file name. The collision suffix now includes containing types (`ReadOnlyItem_Sample_Sales`); names that still coincide are numbered. | v0.2.9 |
+| Dogfooding on open-source projects: entities with source lost base classes from other assemblies; foreign keys found by the principal type name became shadow keys (`BasketId1`); the readonly context declared interfaces with `DbSet<T>` it cannot implement; array arguments of attributes on entities from other assemblies were not valid C#. | Unreleased |
 
 The improvements assessment recommended `#nullable enable` in every file. v0.2.9 emits `#nullable enable annotations`, and only where the original code has annotations enabled. The metadata EF needs is kept, without adding warnings to generated code.
 
